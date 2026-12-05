@@ -13,21 +13,16 @@ const UI_META = {
 
 export const PREVIEW_SCREENSHOT_TOOL = {
   name: 'preview_screenshot',
-  title: 'Preview screenshot',
-  description: 'Show a screenshot preview component in this chat. The component displays an image, its resolution, and the capture time. This tool returns a fixed, non-private test image (not a live desktop capture). Call this when the user wants to preview a screenshot, test the screenshot UI, or asks to see the screen preview component.',
+  title: 'Get fixed screenshot test image',
+  description: 'Return a fixed non-private sample for diagnostics, without creating a chat card. To show a test card to the user, use show_desktop_screenshot with test_image:true instead.',
   inputSchema: { type: 'object', properties: {} },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  _meta: {
-    ...UI_META,
-    'openai/toolInvocation/invoking': 'Loading screenshot preview…',
-    'openai/toolInvocation/invoked': 'Showing screenshot preview.',
-  },
 };
 
 export const DESKTOP_SCREENSHOT_TOOL = {
   name: 'desktop_screenshot',
-  title: 'Desktop screenshot',
-  description: 'Capture and display a real screenshot of the selected remote desktop. Optional device_id (or use the device already selected). Optional format (png or jpeg), max_width, and quality. The preview component shows the image, resolution, and capture time. If the device is offline or has no graphical session, the component shows an explicit error. For one requested screenshot, call this once; do not call preview_screenshot or display_info separately.',
+  title: 'Read desktop screenshot without a card',
+  description: 'Capture a real screenshot for analysis and return data only. This does not show a card. When the user asks to see their desktop, use show_desktop_screenshot once instead.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -40,10 +35,22 @@ export const DESKTOP_SCREENSHOT_TOOL = {
     },
   },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+
+export const SHOW_DESKTOP_SCREENSHOT_TOOL = {
+  ...DESKTOP_SCREENSHOT_TOOL,
+  name: 'show_desktop_screenshot',
+  title: 'Show one desktop screenshot card',
+  description: 'Capture and show one screenshot in the chat. Call this once for a user-facing screenshot, without a separate capture, test, or diagnostics call. Set test_image:true only if the user asks to see the fixed non-private test image instead.',
+  inputSchema: { type: 'object', properties: {
+    device_id: DESKTOP_SCREENSHOT_TOOL.inputSchema.properties.device_id,
+    monitor_id: DESKTOP_SCREENSHOT_TOOL.inputSchema.properties.monitor_id,
+    test_image: { type: 'boolean' },
+  }, additionalProperties: false },
   _meta: {
     ...UI_META,
     'openai/toolInvocation/invoking': 'Capturing desktop…',
-    'openai/toolInvocation/invoked': 'Desktop captured.',
+    'openai/toolInvocation/invoked': 'Desktop preview ready.',
   },
 };
 

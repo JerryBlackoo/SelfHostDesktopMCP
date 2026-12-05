@@ -8,7 +8,7 @@ import { createPairing } from './pairing.js';
 import { createWeb } from './web.js';
 import { listAppResources, readAppResource } from './mcp-apps/resources.js';
 import { createScreenshotDownloads } from './mcp-apps/screenshot-download.js';
-import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, VIEWER_REFRESH_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
+import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, SHOW_DESKTOP_SCREENSHOT_TOOL, VIEWER_REFRESH_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
 
 const VERSION = '0.1.0';
 const PROTOCOL_VERSION = 1;
@@ -113,6 +113,7 @@ const GATEWAY_TOOLS = [
   },
   PREVIEW_SCREENSHOT_TOOL,
   DESKTOP_SCREENSHOT_TOOL,
+  SHOW_DESKTOP_SCREENSHOT_TOOL,
   VIEWER_REFRESH_TOOL,
   ...DESKTOP_ACTION_TOOLS,
 ];
@@ -199,11 +200,15 @@ async function callTool(ctx, params, rpcId) {
       tool = inner; args = { ...innerArgs, ...(args.device_id ? { device_id: args.device_id } : {}) };
     }
     if (tool === 'preview_screenshot') return handlePreviewScreenshot();
-    if (tool === 'desktop_screenshot' || tool === VIEWER_REFRESH_TOOL.name) {
+    if (tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name && args.test_image === true) return handlePreviewScreenshot();
+    if (tool === 'desktop_screenshot' || tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name || tool === VIEWER_REFRESH_TOOL.name) {
+      const showing = tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name;
       const inViewer = tool === VIEWER_REFRESH_TOOL.name;
       const exportPng = inViewer && args.download === true;
       const input = inViewer ? { device_id: args.device_id, target: 'ui', format: exportPng ? 'png' : 'jpeg',
-        max_width: exportPng ? 4096 : 1800, ...(exportPng ? {} : { quality: 85 }) } : args;
+        max_width: exportPng ? 4096 : 1800, ...(exportPng ? {} : { quality: 85 }) } : showing
+        ? { device_id: args.device_id, monitor_id: args.monitor_id, target: 'ui', format: 'jpeg', max_width: 1800, quality: 85 }
+        : args;
       const shot = await handleDesktopScreenshot({ resolveDevice, relay, listDevices, RelayError }, ctx, input);
       if (exportPng && !shot.isError) {
         const download = screenshotDownloads.issue(shot);

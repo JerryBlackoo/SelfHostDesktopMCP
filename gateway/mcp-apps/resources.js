@@ -5,6 +5,12 @@ import { DESKTOP_UI_URI } from '../../lib/desktop-result.js';
 
 export { DESKTOP_UI_URI };
 
+// A ChatGPT transcript can persist the exact URI recorded at tool invocation.
+const LEGACY_URIS = new Set([
+  'ui://remote-desktop/viewer.html',
+  'ui://remote-desktop/viewer-v2.html',
+  'ui://remote-desktop/viewer-v3.html',
+]);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const VIEWER_CANDIDATES = [
   path.resolve(here, '../../apps/desktop-viewer/dist/viewer.html'),
@@ -20,7 +26,7 @@ export function listAppResources() {
 }
 
 export function readAppResource(uri, publicUrl) {
-  if (uri !== DESKTOP_UI_URI) return null;
+  if (uri !== DESKTOP_UI_URI && !LEGACY_URIS.has(uri)) return null;
   const file = VIEWER_CANDIDATES.find((p) => fs.existsSync(p));
   if (!file) {
     const err = new Error('Viewer HTML is not built (run npm run build:viewer)');
@@ -29,7 +35,7 @@ export function readAppResource(uri, publicUrl) {
   }
   return {
     contents: [{
-      uri: DESKTOP_UI_URI,
+      uri,
       mimeType: 'text/html;profile=mcp-app',
       text: fs.readFileSync(file, 'utf8'),
       _meta: {
