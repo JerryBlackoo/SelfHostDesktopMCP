@@ -34,6 +34,7 @@ export function readAppResource(uri) {
       text: fs.readFileSync(file, 'utf8'),
       _meta: {
         ui: { prefersBorder: true },
+        'openai/ui': { availableDisplayModes: ['inline', 'fullscreen'] },
         'openai/widgetPrefersBorder': true,
       },
     }],

@@ -68,6 +68,8 @@ test('resources/list and resources/read serve the viewer', async () => {
   assert.match(doc.text, /id="screen"/);
   assert.match(doc.text, /刷新截图/);
   assert.match(doc.text, /正在加载预览组件/);
+  assert.deepEqual(doc._meta['openai/ui'].availableDisplayModes, ['inline', 'fullscreen']);
+  assert.match(doc.text, /data-mode="view"/);
   // The served bundle (not just the source template) must contain every
   // required control or its initialization aborts before the host handshake.
   for (const id of ['refresh', 'live', 'kbd-toggle', 'fullscreen', 'kbd-form', 'kbd-input', 'kbd-send']) {
@@ -130,6 +132,16 @@ test('desktop_screenshot with a mock agent returns the fixture image', async () 
   const img = result.content.find((c) => c.type === 'image');
   assert.equal(img.data, fs.readFileSync(FIXTURE).toString('base64'));
   assert.equal(result._meta.screenshot.data, img.data);
+});
+
+test('widget-only screenshot keeps image bytes out of model-visible fields', async () => {
+  const { body } = await rpc('tools/call', { name: 'desktop_screenshot', arguments: { device_id: 'dev1', target: 'ui' } });
+  const r = body.result;
+  assert.equal(r.structuredContent.status, 'ok');
+  assert.ok(r.structuredContent.frame_id);
+  assert.equal(r.structuredContent.image_data_url, undefined);
+  assert.ok(!r.content.some((c) => c.type === 'image'));
+  assert.equal(r._meta.screenshot.data, fs.readFileSync(FIXTURE).toString('base64'));
 });
 
 test('audit logs do not contain screenshot bytes', () => {

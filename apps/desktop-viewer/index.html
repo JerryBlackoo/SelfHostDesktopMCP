@@ -5,37 +5,48 @@
 <title>Remote Desktop</title>
 <link rel="stylesheet" href="./style.css">
 <body>
-  <div id="desktop-viewer">
+  <main id="desktop-viewer" data-mode="view">
     <header class="bar">
-      <div class="title">
-        <span class="dot" aria-hidden="true"></span>
-        <span id="status" data-state="wait" role="status">正在加载桌面预览…</span>
-      </div>
-      <div class="actions">
-        <button id="refresh" type="button" title="刷新截图" aria-label="刷新截图" disabled>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
-        </button>
-        <button id="live" type="button" title="低频自动刷新" aria-label="低频自动刷新" aria-pressed="false" disabled>
-          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="8,5 20,12 8,19"></polygon></svg>
-        </button>
-        <button id="kbd-toggle" type="button" title="键盘输入" aria-label="键盘输入" aria-pressed="false" disabled>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"></rect><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"></path></svg>
-        </button>
-        <button id="fullscreen" type="button" title="全屏" aria-label="全屏" disabled
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"></path></svg>
-        </button>
-      </div>
+      <strong>远程桌面</strong><span id="status" role="status">正在加载预览组件…</span>
+      <span id="mode-label">查看模式</span>
     </header>
-    <div class="stage">
+    <div class="actions" aria-label="截图操作">
+      <button id="detail" type="button" disabled>查看大图</button>
+      <button id="fullscreen" type="button" disabled>全屏</button>
+      <button id="refresh" type="button" disabled>刷新截图</button>
+      <button id="live" type="button" aria-pressed="false" disabled>连续刷新</button>
+      <label id="live-options" hidden>画质
+        <select id="quality" aria-label="连续刷新画质"><option value="balanced">流畅</option><option value="detail">清晰</option></select>
+      </label>
+      <label id="rate-options" hidden>间隔 <select id="rate" aria-label="连续刷新间隔"><option value="1000">1 秒</option><option value="2000">2 秒</option></select></label>
+    </div>
+    <div class="stage" id="stage">
       <p id="placeholder">正在加载预览组件…</p>
-      <img id="screen" alt="Remote desktop screenshot" hidden>
+      <img id="screen" alt="远程桌面截图" draggable="false" hidden>
+    </div>
+    <div id="zoom-tools" class="actions" aria-label="缩放截图" hidden>
+      <button id="zoom-out" type="button">−</button><output id="zoom-label">100%</output>
+      <button id="zoom-in" type="button">＋</button>
+      <button id="fit" type="button">适应窗口</button><button id="actual" type="button">1:1 像素</button>
+    </div>
+    <p id="meta" class="meta"></p>
+    <div class="actions" aria-label="导出和控制">
+      <button id="original" type="button" disabled>获取高清 PNG</button>
+      <a id="save" hidden download>保存已获取的图</a>
+      <button id="control" type="button" disabled>进入控制模式</button>
+      <button id="stop" type="button" hidden>停止远程控制</button>
+      <button id="kbd-toggle" type="button" aria-pressed="false" hidden>键盘</button>
+      <label id="pointer-options" hidden>手势
+        <select id="pointer" aria-label="控制手势"><option value="click">点击／拖拽</option><option value="move">移动指针</option><option value="scroll">滚动</option></select>
+      </label>
     </div>
     <form id="kbd-form" class="kbd" hidden>
-      <input id="kbd-input" type="text" autocomplete="off" placeholder="输入文字到远程桌面" aria-label="远程键盘输入">
-      <button id="kbd-send" type="submit" title="发送文字" aria-label="发送文字">↵</button>
+      <input id="kbd-input" type="text" autocomplete="off" placeholder="向远端窗口发送文字" aria-label="远程键盘输入">
+      <button id="kbd-send" type="submit">发送</button>
+      <button id="kbd-enter" type="button">回车</button>
     </form>
-    <p id="meta" class="meta"></p>
-  </div>
+    <p id="help" class="meta">查看模式下不会向电脑发送鼠标或键盘操作。</p>
+  </main>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

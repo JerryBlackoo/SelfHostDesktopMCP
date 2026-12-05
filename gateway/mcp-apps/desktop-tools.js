@@ -94,7 +94,7 @@ export async function handleDesktopScreenshot(deps, ctx, args = {}) {
   if (Number.isFinite(quality)) forward.quality = quality;
   try {
     const result = await relay(deviceId, 'tools/call', { name: 'desktop_screenshot', arguments: forward }, 45_000);
-    return enrichDeviceResult(result, { device_id: deviceId, device_name: info.name });
+    return enrichDeviceResult(result, { device_id: deviceId, device_name: info.name, uiOnly: args.target === 'ui' });
   } catch (e) {
     if (e instanceof RelayError && e.code === 'DEVICE_OFFLINE') {
       return screenshotResult({
@@ -113,7 +113,7 @@ export async function handleDesktopScreenshot(deps, ctx, args = {}) {
   }
 }
 
-function enrichDeviceResult(result, { device_id, device_name }) {
+function enrichDeviceResult(result, { device_id, device_name, uiOnly }) {
   const sc = {
     ...(result?.structuredContent ?? {}),
     device_id,
@@ -123,6 +123,19 @@ function enrichDeviceResult(result, { device_id, device_name }) {
   };
   const imageItem = Array.isArray(result?.content) ? result.content.find((c) => c.type === 'image') : null;
   const metaShot = result?._meta?.screenshot ?? (imageItem ? { mimeType: imageItem.mimeType, data: imageItem.data } : null);
+  // Widget polling does not need to send image bytes to the model or duplicate
+  // them in structuredContent. Keep diagnostics and device scope unchanged.
+  if (uiOnly) {
+    const fallback = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(sc.image_data_url ?? '');
+    const shot = metaShot?.data ? metaShot : (fallback ? { mimeType: fallback[1], data: fallback[2] } : null);
+    delete sc.image_data_url;
+    return {
+      content: (result?.content ?? []).filter((c) => c.type !== 'image'),
+      structuredContent: sc,
+      _meta: { ...(result?._meta ?? {}), ...(shot ? { screenshot: shot } : {}) },
+      isError: !!result?.isError,
+    };
+  }
   if (metaShot?.data && !sc.image_data_url) sc.image_data_url = `data:${metaShot.mimeType || 'image/png'};base64,${metaShot.data}`;
   return {
     content: result?.content ?? [],
