@@ -19,7 +19,7 @@ export function listAppResources() {
   }];
 }
 
-export function readAppResource(uri) {
+export function readAppResource(uri, publicUrl) {
   if (uri !== DESKTOP_UI_URI) return null;
   const file = VIEWER_CANDIDATES.find((p) => fs.existsSync(p));
   if (!file) {
@@ -34,7 +34,8 @@ export function readAppResource(uri) {
       text: fs.readFileSync(file, 'utf8'),
       _meta: {
         ui: { prefersBorder: true },
-        'openai/ui': { availableDisplayModes: ['inline', 'fullscreen'] },
+        'openai/ui': { availableDisplayModes: ['inline'] },
+        ...(publicUrl ? { 'openai/widgetCSP': { redirect_domains: [new URL(publicUrl).origin] } } : {}),
         'openai/widgetPrefersBorder': true,
       },
     }],

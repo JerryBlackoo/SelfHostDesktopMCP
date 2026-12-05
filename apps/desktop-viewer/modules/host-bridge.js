@@ -28,6 +28,16 @@ export function bridge(onResult,onStatus,onTeardown,onMode) {
       if(window.openai?.callTool)return window.openai.callTool(name,args);
       throw new Error('尚未连接到 ChatGPT 工具。');
     },
+    canOpen(){return connected||typeof window.openai?.openExternal==='function'},
+    async open(url){
+      if(connected){
+        try {const r=await app.openLink({url},{timeout:3000});if(!r.isError)return true;}catch{}
+      }
+      if(window.openai?.openExternal){
+        try {await window.openai.openExternal({href:url});return true;}catch{}
+      }
+      return false;
+    },
     async display(mode){
       const available=app.getHostContext()?.availableDisplayModes;
       if(connected&&(!available||available.includes(mode))){

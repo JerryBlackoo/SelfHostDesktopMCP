@@ -27,7 +27,7 @@ export const PREVIEW_SCREENSHOT_TOOL = {
 export const DESKTOP_SCREENSHOT_TOOL = {
   name: 'desktop_screenshot',
   title: 'Desktop screenshot',
-  description: 'Capture and display a real screenshot of the selected remote desktop. Optional device_id (or use the device already selected). Optional format (png or jpeg), max_width, and quality. The preview component shows the image, resolution, and capture time. If the device is offline or has no graphical session, the component shows an explicit error.',
+  description: 'Capture and display a real screenshot of the selected remote desktop. Optional device_id (or use the device already selected). Optional format (png or jpeg), max_width, and quality. The preview component shows the image, resolution, and capture time. If the device is offline or has no graphical session, the component shows an explicit error. For one requested screenshot, call this once; do not call preview_screenshot or display_info separately.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -45,6 +45,19 @@ export const DESKTOP_SCREENSHOT_TOOL = {
     'openai/toolInvocation/invoking': 'Capturing desktop…',
     'openai/toolInvocation/invoked': 'Desktop captured.',
   },
+};
+
+// Data-only internal actions must never have a UI resource binding; otherwise
+// ChatGPT may mount another card for every refresh or attempted download.
+export const VIEWER_REFRESH_TOOL = {
+  name: 'desktop_viewer_refresh',
+  description: 'Update the existing screenshot viewer, optionally preparing a one-time PNG download.',
+  inputSchema: { type: 'object', properties: {
+    device_id: { type: 'string' },
+    download: { type: 'boolean' },
+  }, required: ['device_id'] },
+  annotations: { readOnlyHint: true, destructiveHint: false },
+  _meta: { ui: { visibility: ['app'] } },
 };
 
 export function handlePreviewScreenshot() {
@@ -150,7 +163,6 @@ const ACTION = (name, description, properties, required, { readOnly = false } = 
   description,
   inputSchema: { type: 'object', properties: { device_id: { type: 'string', description: 'Target device (optional if one is selected).' }, ...properties }, required },
   annotations: { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: false },
-  _meta: { ...UI_META },
 });
 
 export const DESKTOP_ACTION_TOOLS = [

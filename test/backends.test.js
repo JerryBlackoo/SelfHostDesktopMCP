@@ -160,7 +160,7 @@ test('commands installed outside the service PATH are found via extra_path (e.g.
 test('stable mode: tools/list never changes, add-on servers are reached with tools_list + tool_call', async () => {
   const listStable = async () => (await mcp('tools/list', {}, null)).tools.map((t) => t.name).sort();
   const before = await listStable();
-  assert.deepEqual(before, ['desktop_control_start', 'desktop_control_stop', 'desktop_display_info', 'desktop_keyboard_press', 'desktop_keyboard_type', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_move', 'desktop_mouse_scroll', 'desktop_screenshot', 'desktop_window_focus', 'desktop_windows_list', 'device_select', 'devices_list', 'echo', 'preview_screenshot', 'tool_call', 'tools_list'], 'default mode is stable: meta tools + built-in snapshot');
+  assert.deepEqual(before, ['desktop_control_start', 'desktop_control_stop', 'desktop_display_info', 'desktop_keyboard_press', 'desktop_keyboard_type', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_move', 'desktop_mouse_scroll', 'desktop_screenshot', 'desktop_viewer_refresh', 'desktop_window_focus', 'desktop_windows_list', 'device_select', 'devices_list', 'echo', 'preview_screenshot', 'tool_call', 'tools_list'], 'default mode is stable: meta tools + built-in snapshot');
 
   await api('/devices/bx/backends', { template: 'custom', name: 'mock-srv', params: { command: 'node', args: [FIXTURE] } }).catch(() => {});
   await until(async () => (await toolNames()).includes('mock_srv_ping2')); // live view has it …

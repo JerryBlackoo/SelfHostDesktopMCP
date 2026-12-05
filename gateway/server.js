@@ -7,7 +7,8 @@ import { createOAuth } from './oauth.js';
 import { createPairing } from './pairing.js';
 import { createWeb } from './web.js';
 import { listAppResources, readAppResource } from './mcp-apps/resources.js';
-import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
+import { createScreenshotDownloads } from './mcp-apps/screenshot-download.js';
+import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, VIEWER_REFRESH_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
 
 const VERSION = '0.1.0';
 const PROTOCOL_VERSION = 1;
@@ -33,6 +34,7 @@ const db = openDb(cfg.db);
 const log = (lvl, msg) => console.log(`[${lvl}] ${msg}`);
 const oauth = createOAuth({ db, publicUrl: cfg.publicUrl, log });
 const pairing = createPairing({ db, log });
+const screenshotDownloads = createScreenshotDownloads(cfg.publicUrl);
 const json = (res, code, body, headers = {}) => {
   res.writeHead(code, { 'content-type': 'application/json', ...headers });
   res.end(JSON.stringify(body));
@@ -111,6 +113,7 @@ const GATEWAY_TOOLS = [
   },
   PREVIEW_SCREENSHOT_TOOL,
   DESKTOP_SCREENSHOT_TOOL,
+  VIEWER_REFRESH_TOOL,
   ...DESKTOP_ACTION_TOOLS,
 ];
 const META = new Set(GATEWAY_TOOLS.map((t) => t.name));
@@ -172,7 +175,7 @@ async function handleRpc(ctx, msg) {
     case 'tools/call': return callTool(ctx, params, id);
     case 'resources/list': return { resources: listAppResources() };
     case 'resources/read': {
-      const body = readAppResource(params.uri);
+      const body = readAppResource(params.uri, cfg.publicUrl);
       if (!body) throw rpcError(-32602, `Unknown resource: ${String(params.uri ?? '').slice(0, 80)}`);
       return body;
     }
@@ -196,8 +199,17 @@ async function callTool(ctx, params, rpcId) {
       tool = inner; args = { ...innerArgs, ...(args.device_id ? { device_id: args.device_id } : {}) };
     }
     if (tool === 'preview_screenshot') return handlePreviewScreenshot();
-    if (tool === 'desktop_screenshot') {
-      return handleDesktopScreenshot({ resolveDevice, relay, listDevices, RelayError }, ctx, args);
+    if (tool === 'desktop_screenshot' || tool === VIEWER_REFRESH_TOOL.name) {
+      const inViewer = tool === VIEWER_REFRESH_TOOL.name;
+      const exportPng = inViewer && args.download === true;
+      const input = inViewer ? { device_id: args.device_id, target: 'ui', format: exportPng ? 'png' : 'jpeg',
+        max_width: exportPng ? 4096 : 1800, ...(exportPng ? {} : { quality: 85 }) } : args;
+      const shot = await handleDesktopScreenshot({ resolveDevice, relay, listDevices, RelayError }, ctx, input);
+      if (exportPng && !shot.isError) {
+        const download = screenshotDownloads.issue(shot);
+        if (download) shot._meta.download = download;
+      }
+      return shot;
     }
     if (DESKTOP_ACTION_NAMES.has(tool)) {
       return handleDesktopAction({ resolveDevice, relay, listDevices, RelayError }, ctx, tool, args);
@@ -352,6 +364,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
     if (url.pathname === '/health') return json(res, 200, { status: 'ok', version: VERSION });
+    if (await screenshotDownloads.handle(req, res, url)) return;
     if (await web.handle(req, res, url)) return;
     if (await oauth.handle(req, res, url)) return;
     if (await pairing.handle(req, res, url)) return;

@@ -114,7 +114,7 @@ MIT — see [LICENSE](LICENSE). Provided as is; running an agent that executes c
 
 ## ChatGPT screenshot preview and desktop control
 
-The gateway advertises an MCP Apps UI at `ui://remote-desktop/viewer-v3.html`. After connecting ChatGPT to `https://mcp.powershareev.com/mcp`, refresh the tool list and:
+The gateway advertises an MCP Apps UI at `ui://remote-desktop/viewer-v4.html`. After connecting ChatGPT to `https://mcp.powershareev.com/mcp`, refresh the tool list and:
 
 1. Call `preview_screenshot` in a new web chat. The widget should show a fixed 480×270 test card (not a live desktop). Accept this only if you can see the image in the component.
 2. Call `desktop_screenshot` to capture the selected device (Linux X11). The same widget shows the image, resolution, and time. Failures display 电脑离线, 没有图形会话, or 图片太大.
@@ -124,10 +124,8 @@ Build the widget with `npm run build:viewer` (also runs first in `npm test`). Th
 
 ### Mobile screenshot viewer
 
-The widget starts in **View mode**. Tap the screenshot or **查看大图** to reveal zoom controls. Double-tap or pinch to zoom, and drag to pan. **全屏** requests the host's fullscreen mode and falls back to an enlarged in-widget view. It cannot force the ChatGPT client to grant fullscreen.
+The widget is read-only. It shows the image, resolution, and three actions: enlarge/collapse, refresh, and download. Tap the image or **放大** to enlarge within the chat; **缩回** always collapses it. Pinch and pan never send input to the computer. Existing separate MCP desktop actions remain available as data-only tools. In-card refresh and download share a component-only data tool without a UI binding, so they do not request a second screenshot card.
 
-**进入控制模式** explicitly enables remote input. The default single-pointer gesture clicks or drags; the gesture selector also supports moving and scrolling. Two-finger gestures never issue remote input. **停止远程控制** exits locally immediately and requests a server-side stop. Rejected or stale operations return to View mode. Device-side authorization and step limits remain in force.
+**下载原图** requests a fresh, full-width PNG and issues a three-minute, single-use HTTPS browser handoff. The secret stays in widget-only metadata and the link fragment, not screenshot URLs in model-visible output, access logs, or a public directory. The browser page uses a same-origin POST to return an attachment and consumes the secret; there is no disk persistence or external image host. The server uses a bounded memory cache and drops expired entries. Open the link only for the intended user, as a bearer link can be used by anyone who obtains it before expiry.
 
-Automatic refresh is off by default. It waits for each capture to complete and can be stopped at any time. Hidden or closed viewers stop scheduling frames; failures stop the loop and expose the manual retry. **获取高清 PNG** asks the device for the highest supported width (up to 4096 pixels and the device size limit), without changing the screenshot through viewport zoom. The save link uses a private in-memory Blob; a ChatGPT sandbox may block file downloads. No public screenshot link or server-side screenshot store is created.
-
-Refresh the tools in your ChatGPT connection after deploying a new viewer resource URI, and call the screenshot tool in a new message. Previously generated cards may retain their old resource binding.
+Refresh the tools in your ChatGPT connection after deploying a new widget version, then call the screenshot tool in a fresh message. Older cards retain old bindings.

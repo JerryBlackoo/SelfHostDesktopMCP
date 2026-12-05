@@ -2,51 +2,24 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Remote Desktop</title>
+<title>桌面截图</title>
 <link rel="stylesheet" href="./style.css">
 <body>
-  <main id="desktop-viewer" data-mode="view">
-    <header class="bar">
-      <strong>远程桌面</strong><span id="status" role="status">正在加载预览组件…</span>
-      <span id="mode-label">查看模式</span>
-    </header>
-    <div class="actions" aria-label="截图操作">
-      <button id="detail" type="button" disabled>查看大图</button>
-      <button id="fullscreen" type="button" disabled>全屏</button>
-      <button id="refresh" type="button" disabled>刷新截图</button>
-      <button id="live" type="button" aria-pressed="false" disabled>连续刷新</button>
-      <label id="live-options" hidden>画质
-        <select id="quality" aria-label="连续刷新画质"><option value="balanced">流畅</option><option value="detail">清晰</option></select>
-      </label>
-      <label id="rate-options" hidden>间隔 <select id="rate" aria-label="连续刷新间隔"><option value="1000">1 秒</option><option value="2000">2 秒</option></select></label>
-    </div>
-    <div class="stage" id="stage">
-      <p id="placeholder">正在加载预览组件…</p>
-      <img id="screen" alt="远程桌面截图" draggable="false" hidden>
-    </div>
-    <div id="zoom-tools" class="actions" aria-label="缩放截图" hidden>
-      <button id="zoom-out" type="button">−</button><output id="zoom-label">100%</output>
-      <button id="zoom-in" type="button">＋</button>
-      <button id="fit" type="button">适应窗口</button><button id="actual" type="button">1:1 像素</button>
-    </div>
-    <p id="meta" class="meta"></p>
-    <div class="actions" aria-label="导出和控制">
-      <button id="original" type="button" disabled>获取高清 PNG</button>
-      <a id="save" hidden download>保存已获取的图</a>
-      <button id="control" type="button" disabled>进入控制模式</button>
-      <button id="stop" type="button" hidden>停止远程控制</button>
-      <button id="kbd-toggle" type="button" aria-pressed="false" hidden>键盘</button>
-      <label id="pointer-options" hidden>手势
-        <select id="pointer" aria-label="控制手势"><option value="click">点击／拖拽</option><option value="move">移动指针</option><option value="scroll">滚动</option></select>
-      </label>
-    </div>
-    <form id="kbd-form" class="kbd" hidden>
-      <input id="kbd-input" type="text" autocomplete="off" placeholder="向远端窗口发送文字" aria-label="远程键盘输入">
-      <button id="kbd-send" type="submit">发送</button>
-      <button id="kbd-enter" type="button">回车</button>
-    </form>
-    <p id="help" class="meta">查看模式下不会向电脑发送鼠标或键盘操作。</p>
-  </main>
-  <script type="module" src="./app.js"></script>
+<main id="desktop-viewer">
+  <div class="bar">
+    <p id="meta" aria-live="polite"></p>
+    <button id="fit" type="button" hidden>适应</button>
+    <button id="zoom" type="button" aria-label="切换放大" disabled>放大</button>
+    <button id="refresh" type="button" aria-label="刷新截图" disabled>刷新</button>
+    <button id="download" type="button" disabled>下载原图</button>
+    <a id="save" target="_blank" rel="noopener noreferrer" hidden>打开浏览器下载</a>
+  </div>
+  <div id="stage" class="stage">
+    <p id="placeholder">正在加载截图…</p>
+    <img id="screen" alt="桌面截图，点击放大" draggable="false" hidden>
+  </div>
+  <p id="status" role="status">正在连接 ChatGPT…</p>
+</main>
+<script type="module" src="./app.js"></script>
 </body>
 </html>
