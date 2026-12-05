@@ -114,7 +114,7 @@ MIT — see [LICENSE](LICENSE). Provided as is; running an agent that executes c
 
 ## ChatGPT screenshot preview and desktop control
 
-The gateway advertises an MCP Apps UI at `ui://remote-desktop/viewer.html`. After connecting ChatGPT to `https://mcp.powershareev.com/mcp`, refresh the tool list and:
+The gateway advertises an MCP Apps UI at `ui://remote-desktop/viewer-v2.html`. After connecting ChatGPT to `https://mcp.powershareev.com/mcp`, refresh the tool list and:
 
 1. Call `preview_screenshot` in a new web chat. The widget should show a fixed 480×270 test card (not a live desktop). Accept this only if you can see the image in the component.
 2. Call `desktop_screenshot` to capture the selected device (Linux X11). The same widget shows the image, resolution, and time. Failures display 电脑离线, 没有图形会话, or 图片太大.

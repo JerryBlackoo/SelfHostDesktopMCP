@@ -137,3 +137,5 @@ html, body {
   cursor: pointer;
 }
 #desktop-viewer:fullscreen { background: #000; padding: 12px; }
+
+#screen[hidden], #placeholder[hidden] { display: none; }

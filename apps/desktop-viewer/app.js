@@ -1,3 +1,5 @@
+import { App } from '@modelcontextprotocol/ext-apps';
+
 const STATUS = {
   offline: '电脑离线',
   no_display: '没有图形会话',
@@ -8,8 +10,11 @@ const STATUS = {
 };
 
 const $ = (id) => document.getElementById(id);
-let rpcId = 1;
-const pending = new Map();
+const app = new App({ name: 'Remote Desktop Viewer', version: '1.1.0' });
+let connected = false;
+let received = false;
+let resultTimer;
+let legacyTimer;
 let liveTimer = null;
 let liveFrames = 0;
 const LIVE_MS = 1000;
@@ -44,6 +49,9 @@ function imageFromResult(result) {
 
 function render(result) {
   if (!result) return;
+  received = true;
+  clearTimeout(resultTimer);
+  clearInterval(legacyTimer);
   const sc = result.structuredContent ?? {};
   const src = imageFromResult(result);
   const status = sc.status || (result.isError ? 'error' : (src ? 'ok' : 'waiting'));
@@ -62,19 +70,15 @@ function render(result) {
     screen.src = src;
     screen.hidden = false;
     placeholder.hidden = true;
-  } else if (src) {
-    // keep previous frame on a control-result that has no new image
-    screen.hidden = false;
-    placeholder.hidden = true;
-  } else if (!screen.src) {
+  } else if (status !== 'ok' || !screen.getAttribute('src')) {
     screen.hidden = true;
+    screen.removeAttribute('src');
     placeholder.hidden = false;
-    placeholder.textContent = msg || '等待截图…';
+    placeholder.textContent = msg || '工具未返回可显示的图片。';
   }
 
   const bits = [];
-  if (sc.display_width && sc.display_height) bits.push(`${sc.display_width} × ${sc.display_height}`);
-  else if (sc.width && sc.height) bits.push(`${sc.width} × ${sc.height}`);
+  if (sc.width && sc.height) bits.push(`${sc.width} × ${sc.height}`);
   if (sc.mime_type) bits.push((sc.mime_type.split('/')[1] || sc.mime_type).toUpperCase());
   if (sc.captured_at) bits.push(formatTime(sc.captured_at));
   if (bits.length) $('meta').textContent = bits.join(' · ');
@@ -84,7 +88,12 @@ function render(result) {
   else if (sc.source === 'fixed_test') root.dataset.tool = 'preview_screenshot';
   if (sc.device_id) root.dataset.deviceId = sc.device_id;
   if (sc.frame_id) root.dataset.frameId = sc.frame_id;
-  const canClick = status === 'ok' && sc.source !== 'fixed_test' && !!root.dataset.frameId;
+  const canClick = status === 'ok' && !!src && sc.source !== 'fixed_test' && !!sc.frame_id;
+  if (!canClick) delete root.dataset.frameId;
+  $('live').disabled = !canClick;
+  $('kbd-toggle').disabled = !canClick;
+  $('fullscreen').disabled = !src;
+  if (!canClick) $('kbd-form').hidden = true;
   screen.classList.toggle('clickable', canClick);
   $('refresh').disabled = false;
 }
@@ -92,47 +101,23 @@ function render(result) {
 function fromOpenAi() {
   const oai = window.openai;
   if (!oai) return null;
-  const envelope = oai.toolResponseMetadata?.mcp_tool_result || oai.toolResponseMetadata?.call_tool_result || {};
+  const metadata = oai.toolResponseMetadata;
+  const wrapped = metadata?.mcp_tool_result ?? metadata?.call_tool_result;
+  const envelope = wrapped?.mcp_tool_result ?? wrapped ?? {};
+
   if (!oai.toolOutput && !envelope.content && !envelope._meta && !envelope.structuredContent) return null;
   return {
-    structuredContent: oai.toolOutput ?? envelope.structuredContent,
+    structuredContent: envelope.structuredContent ?? oai.toolOutput,
     content: envelope.content,
     _meta: envelope._meta || oai.toolResponseMetadata,
     isError: envelope.isError,
   };
 }
 
-function send(method, params) {
-  const id = rpcId++;
-  const p = new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    setTimeout(() => {
-      if (pending.has(id)) {
-        pending.delete(id);
-        reject(new Error('host request timed out'));
-      }
-    }, 45_000);
-  });
-  parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
-  return p;
-}
-
-window.addEventListener('message', (event) => {
-  const msg = event.data;
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.id != null && pending.has(msg.id)) {
-    const { resolve, reject } = pending.get(msg.id);
-    pending.delete(msg.id);
-    if (msg.error) reject(new Error(msg.error.message || 'tool error'));
-    else resolve(msg.result ?? msg);
-    return;
-  }
-  if (msg.method === 'ui/notifications/tool-result') render(msg.params);
-});
-
 async function callServerTool({ name, arguments: args }) {
+  if (connected) return app.callServerTool({ name, arguments: args ?? {} });
   if (window.openai?.callTool) return window.openai.callTool(name, args ?? {});
-  return send('tools/call', { name, arguments: args ?? {} });
+  throw new Error('尚未连接到 ChatGPT 工具。');
 }
 
 function toolArgs(extra = {}) {
@@ -169,7 +154,7 @@ function startLive() {
   $('live').setAttribute('aria-pressed', 'true');
   $('live').title = '停止自动刷新';
   liveTimer = setInterval(async () => {
-    if (document.hidden) return;
+    if (document.hidden || $('refresh').disabled) return;
     liveFrames += 1;
     if (liveFrames > LIVE_MAX_FRAMES) { stopLive(); return; }
     await refreshShot();
@@ -212,7 +197,7 @@ $('screen').addEventListener('click', async (event) => {
 $('kbd-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const text = $('kbd-input').value;
-  if (!text) return;
+  if (!text || !$('desktop-viewer').dataset.frameId) return;
   $('kbd-send').disabled = true;
   try {
     const result = await callServerTool({ name: 'desktop_keyboard_type', arguments: toolArgs({ text }) });
@@ -226,24 +211,36 @@ $('kbd-form').addEventListener('submit', async (event) => {
   }
 });
 
-try {
-  await send('ui/initialize', {
-    appInfo: { name: 'Remote Desktop Viewer', version: '1.0.0' },
-    appCapabilities: {},
-    protocolVersion: '2026-01-26',
-  });
-  parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized' }, '*');
-} catch {
-  // Host may only speak window.openai; that's fine.
+$('screen').addEventListener('error', () => {
+  render({ isError: true, structuredContent: { status: 'error', message: '已收到截图，但图片无法解码或加载。' } });
+});
+
+function pendingStatus(message) {
+  if (received) return;
+  $('status').textContent = message;
+  $('placeholder').textContent = message;
 }
 
-const initial = fromOpenAi();
-if (initial) render(initial);
-else {
-  const t0 = Date.now();
-  const timer = setInterval(() => {
-    const next = fromOpenAi();
-    if (next) { render(next); clearInterval(timer); }
-    else if (Date.now() - t0 > 4000) clearInterval(timer);
-  }, 100);
+app.ontoolresult = render;
+pendingStatus('预览已加载，正在连接 ChatGPT…');
+const readLegacy = () => {
+  const result = fromOpenAi();
+  if (result) render(result);
+};
+window.addEventListener('openai:set_globals', readLegacy);
+readLegacy();
+if (!received) {
+  legacyTimer = setInterval(readLegacy, 150);
+  resultTimer = setTimeout(() => {
+    clearInterval(legacyTimer);
+    pendingStatus(connected ? '组件已连接，但没收到截图。请重新调用截图工具。' : '组件已加载，但未能连接 ChatGPT。请刷新连接后重试。');
+  }, 8000);
+}
+if (window.parent !== window) {
+  app.connect().then(() => {
+    connected = true;
+    pendingStatus('组件已连接，等待截图…');
+  }).catch(() => {
+    pendingStatus('未收到组件连接确认，等待兼容结果…');
+  });
 }

@@ -67,6 +67,14 @@ test('resources/list and resources/read serve the viewer', async () => {
   assert.match(doc.text, /id="desktop-viewer"/);
   assert.match(doc.text, /id="screen"/);
   assert.match(doc.text, /刷新截图/);
+  assert.match(doc.text, /正在加载预览组件/);
+  // The served bundle (not just the source template) must contain every
+  // required control or its initialization aborts before the host handshake.
+  for (const id of ['refresh', 'live', 'kbd-toggle', 'fullscreen', 'kbd-form', 'kbd-input', 'kbd-send']) {
+    assert.ok(doc.text.includes('id="' + id + '"'), 'missing viewer control: ' + id);
+  }
+  assert.doesNotMatch(doc.text, /(?:src|href)="\.\/(?:app\.js|style\.css)"/);
+
 
   const missing = await rpc('resources/read', { uri: 'ui://nope' });
   assert.equal(missing.body.error.code, -32602);
