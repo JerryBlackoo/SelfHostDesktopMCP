@@ -6,6 +6,8 @@ import { openDb, sha256, now } from './db.js';
 import { createOAuth } from './oauth.js';
 import { createPairing } from './pairing.js';
 import { createWeb } from './web.js';
+import { listAppResources, readAppResource } from './mcp-apps/resources.js';
+import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
 
 const VERSION = '0.1.0';
 const PROTOCOL_VERSION = 1;
@@ -107,6 +109,9 @@ const GATEWAY_TOOLS = [
       arguments: { type: 'object', description: 'Arguments for that tool.' },
       device_id: { type: 'string', description: 'Target device (optional if one is selected).' } }, required: ['name'] },
   },
+  PREVIEW_SCREENSHOT_TOOL,
+  DESKTOP_SCREENSHOT_TOOL,
+  ...DESKTOP_ACTION_TOOLS,
 ];
 const META = new Set(GATEWAY_TOOLS.map((t) => t.name));
 
@@ -159,12 +164,19 @@ async function handleRpc(ctx, msg) {
   switch (method) {
     case 'ping': return {};
     case 'tools/list': {
-      if (ctx.mode === 'stable') return { tools: [...GATEWAY_TOOLS, ...builtinSnapshot().map(withDeviceId)] };
+      const extra = (list) => (list ?? []).filter((t) => t && !META.has(t.name)).map(withDeviceId);
+      if (ctx.mode === 'stable') return { tools: [...GATEWAY_TOOLS, ...extra(builtinSnapshot())] };
       const dev = devices.get(resolveDevice(ctx)) ?? [...devices.values()][0]; // 'all': whatever the selected device exposes right now
-      return { tools: [...GATEWAY_TOOLS, ...(dev?.tools ?? []).map(withDeviceId)] };
+      return { tools: [...GATEWAY_TOOLS, ...extra(dev?.tools)] };
     }
     case 'tools/call': return callTool(ctx, params, id);
-    case 'resources/list': return { resources: [] };
+    case 'resources/list': return { resources: listAppResources() };
+    case 'resources/read': {
+      const body = readAppResource(params.uri);
+      if (!body) throw rpcError(-32602, `Unknown resource: ${String(params.uri ?? '').slice(0, 80)}`);
+      return body;
+    }
+    case 'resources/templates/list': return { resourceTemplates: [] };
     case 'prompts/list': return { prompts: [] };
     default: throw rpcError(-32601, `Method not found: ${method}`);
   }
@@ -182,6 +194,13 @@ async function callTool(ctx, params, rpcId) {
       if (!inner || META.has(inner)) throw new RelayError('INVALID_ARGUMENT', 'tool_call needs the name of a device tool (see tools_list)');
       const innerArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
       tool = inner; args = { ...innerArgs, ...(args.device_id ? { device_id: args.device_id } : {}) };
+    }
+    if (tool === 'preview_screenshot') return handlePreviewScreenshot();
+    if (tool === 'desktop_screenshot') {
+      return handleDesktopScreenshot({ resolveDevice, relay, listDevices, RelayError }, ctx, args);
+    }
+    if (DESKTOP_ACTION_NAMES.has(tool)) {
+      return handleDesktopAction({ resolveDevice, relay, listDevices, RelayError }, ctx, tool, args);
     }
     if (tool === 'devices_list') {
       return { content: [{ type: 'text', text: JSON.stringify(listDevices(), null, 2) }] };
@@ -271,7 +290,11 @@ async function handleMcp(req, res) {
       jsonrpc: '2.0', id: msg.id,
       result: {
         protocolVersion: MCP_VERSIONS.includes(asked) ? asked : MCP_VERSIONS[0],
-        capabilities: { tools: { listChanged: false } },
+        capabilities: {
+          tools: { listChanged: false },
+          resources: { listChanged: false },
+          extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+        },
         serverInfo: { name: 'remote-mcp-gateway', version: VERSION },
       },
     }, { 'mcp-session-id': session_id });

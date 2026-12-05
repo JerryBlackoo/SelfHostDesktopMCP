@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote Desktop</title>
+<style>/* Compact ChatGPT-widget viewer. Dark-friendly, mobile-first, no decoration. */
+:root { color-scheme: dark light; }
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  background: transparent;
+  color: inherit;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.4;
+}
+#desktop-viewer { padding: 8px; }
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  margin-bottom: 8px;
+}
+.title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+#status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  opacity: 0.9;
+}
+#status[data-state="err"] { opacity: 1; }
+#status[data-state="test"] { opacity: 0.85; }
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: #666;
+}
+#status[data-state="ok"] ~ .dot,
+.title:has(#status[data-state="ok"]) .dot { background: #22c55e; }
+.title:has(#status[data-state="test"]) .dot { background: #3b82f6; }
+.title:has(#status[data-state="err"]) .dot { background: #ef4444; }
+.title:has(#status[data-state="wait"]) .dot { background: #888; }
+.actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.actions button {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+#refresh:hover:not(:disabled) { opacity: 1; background: color-mix(in srgb, currentColor 12%, transparent); }
+#refresh:disabled { opacity: 0.35; cursor: default; }
+#refresh svg { width: 16px; height: 16px; display: block; }
+.stage {
+  position: relative;
+  width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  min-height: 80px;
+}
+#screen {
+  display: block;
+  width: 100%;
+  height: auto;
+  vertical-align: top;
+  background: #111;
+}
+#placeholder {
+  margin: 0;
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 14px;
+  opacity: 0.8;
+}
+.meta {
+  margin: 8px 0 0;
+  font-size: 12px;
+  opacity: 0.7;
+}
+@media (max-width: 420px) {
+  #desktop-viewer { padding: 6px; }
+  #status { font-size: 12px; }
+}
+
+.actions button {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.actions button:hover:not(:disabled) { opacity: 1; background: color-mix(in srgb, currentColor 12%, transparent); }
+.actions button:disabled { opacity: 0.35; cursor: default; }
+.actions button[aria-pressed="true"] { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
+.actions button svg { width: 16px; height: 16px; display: block; }
+#screen.clickable { cursor: crosshair; }
+.kbd {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.kbd[hidden] { display: none; }
+#kbd-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  color: inherit;
+  padding: 0 10px;
+  font: inherit;
+}
+#kbd-send {
+  appearance: none;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: inherit;
+  cursor: pointer;
+}
+#desktop-viewer:fullscreen { background: #000; padding: 12px; }
+</style>
+<body>
+  <div id="desktop-viewer">
+    <header class="bar">
+      <div class="title">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="status" data-state="wait">等待截图…</span>
+      </div>
+      <button id="refresh" type="button" title="刷新截图" aria-label="刷新截图" disabled>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="23 4 23 10 17 10"></polyline>
+          <polyline points="1 20 1 14 7 14"></polyline>
+          <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+        </svg>
+      </button>
+    </header>
+    <div class="stage">
+      <p id="placeholder">等待截图…</p>
+      <img id="screen" alt="Remote desktop screenshot" hidden>
+    </div>
+    <p id="meta" class="meta"></p>
+  </div>
+  <script type="module">var I={offline:"\u7535\u8111\u79BB\u7EBF",no_display:"\u6CA1\u6709\u56FE\u5F62\u4F1A\u8BDD",too_large:"\u56FE\u7247\u592A\u5927",error:"\u622A\u56FE\u5931\u8D25",stopped:"\u8FDC\u7A0B\u63A7\u5236\u5DF2\u505C\u6B62",rejected:"\u8BF7\u91CD\u65B0\u622A\u56FE\u540E\u518D\u64CD\u4F5C"},n=t=>document.getElementById(t),C=1,l=new Map,f=null,h=0,x=1e3,A=60;function L(t){if(!t)return"";try{let e=new Date(t);return Number.isNaN(e.getTime())?String(t):`${new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(e).replace(/\//g,"-")} (Asia/Shanghai)`}catch{return String(t)}}function M(t){let e=t?._meta?.screenshot;if(e?.data)return`data:${e.mimeType||"image/png"};base64,${e.data}`;let s=t?.structuredContent?.image_data_url;if(typeof s=="string"&&s.startsWith("data:"))return s;let i=Array.isArray(t?.content)?t.content.find(o=>o.type==="image"):null;return i?.data?`data:${i.mimeType||"image/png"};base64,${i.data}`:null}function a(t){if(!t)return;let e=t.structuredContent??{},s=M(t),i=e.status||(t.isError?"error":s?"ok":"waiting"),o=e.message||I[i]||(i==="waiting"?"\u7B49\u5F85\u622A\u56FE\u2026":null),r=i==="ok"?e.source==="fixed_test"?"\u56FA\u5B9A\u6D4B\u8BD5\u56FE \xB7 \u975E\u5B9E\u65F6\u684C\u9762":e.device_name||e.device_id||"\u8FDC\u7A0B\u684C\u9762":o||"\u7B49\u5F85\u622A\u56FE\u2026",b=i==="ok"?e.source==="fixed_test"?"test":"ok":i==="waiting"?"wait":"err";n("status").textContent=r,n("status").dataset.state=b;let d=n("screen"),m=n("placeholder");s&&i==="ok"?(d.src=s,d.hidden=!1,m.hidden=!0):s?(d.hidden=!1,m.hidden=!0):d.src||(d.hidden=!0,m.hidden=!1,m.textContent=o||"\u7B49\u5F85\u622A\u56FE\u2026");let c=[];e.display_width&&e.display_height?c.push(`${e.display_width} \xD7 ${e.display_height}`):e.width&&e.height&&c.push(`${e.width} \xD7 ${e.height}`),e.mime_type&&c.push((e.mime_type.split("/")[1]||e.mime_type).toUpperCase()),e.captured_at&&c.push(L(e.captured_at)),c.length&&(n("meta").textContent=c.join(" \xB7 "));let u=n("desktop-viewer");e.tool?u.dataset.tool=e.tool:e.source==="fixed_test"&&(u.dataset.tool="preview_screenshot"),e.device_id&&(u.dataset.deviceId=e.device_id),e.frame_id&&(u.dataset.frameId=e.frame_id);let E=i==="ok"&&e.source!=="fixed_test"&&!!u.dataset.frameId;d.classList.toggle("clickable",E),n("refresh").disabled=!1}function w(){let t=window.openai;if(!t)return null;let e=t.toolResponseMetadata?.mcp_tool_result||t.toolResponseMetadata?.call_tool_result||{};return!t.toolOutput&&!e.content&&!e._meta&&!e.structuredContent?null:{structuredContent:t.toolOutput??e.structuredContent,content:e.content,_meta:e._meta||t.toolResponseMetadata,isError:e.isError}}function k(t,e){let s=C++,i=new Promise((o,r)=>{l.set(s,{resolve:o,reject:r}),setTimeout(()=>{l.has(s)&&(l.delete(s),r(new Error("host request timed out")))},45e3)});return parent.postMessage({jsonrpc:"2.0",id:s,method:t,params:e},"*"),i}window.addEventListener("message",t=>{let e=t.data;if(!(!e||typeof e!="object")){if(e.id!=null&&l.has(e.id)){let{resolve:s,reject:i}=l.get(e.id);l.delete(e.id),e.error?i(new Error(e.error.message||"tool error")):s(e.result??e);return}e.method==="ui/notifications/tool-result"&&a(e.params)}});async function _({name:t,arguments:e}){return window.openai?.callTool?window.openai.callTool(t,e??{}):k("tools/call",{name:t,arguments:e??{}})}function y(t={}){let e=n("desktop-viewer"),s={...t};return e.dataset.deviceId&&(s.device_id=e.dataset.deviceId),e.dataset.frameId&&!s.frame_id&&(s.frame_id=e.dataset.frameId),s}async function p(){let t=n("desktop-viewer"),e=t.dataset.tool==="preview_screenshot"?"preview_screenshot":"desktop_screenshot",s={};t.dataset.deviceId&&e==="desktop_screenshot"&&(s.device_id=t.dataset.deviceId),n("refresh").disabled=!0,n("status").textContent="\u6B63\u5728\u5237\u65B0\u2026";try{a(await _({name:e,arguments:s}))}catch(i){a({isError:!0,structuredContent:{status:"error",message:i.message||"\u5237\u65B0\u5931\u8D25"}})}}function g(){f&&(clearInterval(f),f=null),h=0,n("live").setAttribute("aria-pressed","false"),n("live").title="\u4F4E\u9891\u81EA\u52A8\u5237\u65B0"}function T(){g(),n("live").setAttribute("aria-pressed","true"),n("live").title="\u505C\u6B62\u81EA\u52A8\u5237\u65B0",f=setInterval(async()=>{if(!document.hidden){if(h+=1,h>A){g();return}await p()}},x)}n("refresh").addEventListener("click",()=>p());n("live").addEventListener("click",()=>f?g():T());n("kbd-toggle").addEventListener("click",()=>{let t=n("kbd-form"),e=t.hasAttribute("hidden");t.toggleAttribute("hidden",!e),n("kbd-toggle").setAttribute("aria-pressed",e?"true":"false"),e&&n("kbd-input").focus()});n("fullscreen").addEventListener("click",async()=>{try{document.fullscreenElement?await document.exitFullscreen():await n("desktop-viewer").requestFullscreen()}catch{}});n("screen").addEventListener("click",async t=>{let e=n("screen");if(!e.classList.contains("clickable"))return;let s=e.getBoundingClientRect();if(!s.width||!s.height)return;let i=Math.min(1,Math.max(0,(t.clientX-s.left)/s.width)),o=Math.min(1,Math.max(0,(t.clientY-s.top)/s.height));n("status").textContent="\u6B63\u5728\u70B9\u51FB\u2026";try{let r=await _({name:"desktop_mouse_click",arguments:y({x:i,y:o,button:"left",click_count:1})});a(r),r?.isError||await p()}catch(r){a({isError:!0,structuredContent:{status:"error",message:r.message||"\u70B9\u51FB\u5931\u8D25"}})}});n("kbd-form").addEventListener("submit",async t=>{t.preventDefault();let e=n("kbd-input").value;if(e){n("kbd-send").disabled=!0;try{let s=await _({name:"desktop_keyboard_type",arguments:y({text:e})});n("kbd-input").value="",a(s),s?.isError||await p()}catch(s){a({isError:!0,structuredContent:{status:"error",message:s.message||"\u8F93\u5165\u5931\u8D25"}})}finally{n("kbd-send").disabled=!1}}});try{await k("ui/initialize",{appInfo:{name:"Remote Desktop Viewer",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"}),parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized"},"*")}catch{}var v=w();if(v)a(v);else{let t=Date.now(),e=setInterval(()=>{let s=w();s?(a(s),clearInterval(e)):Date.now()-t>4e3&&clearInterval(e)},100)}
+</script>
+</body>
+</html>

@@ -47,6 +47,7 @@ export function loadPolicy(file) {
     readonlyReal: p.readonly_paths.map((x) => ({ raw: x, abs: real(x) })),
     allowedReal: p.allowed_paths.map(real),
     allow_custom_backends: user.allow_custom_backends === true,
+    allow_desktop_input: user.allow_desktop_input !== false,
     patterns: p.blocked_patterns.map((x) => new RegExp(x, 'i')),
     cmdRe: new RegExp(`(^|[^\\w.-])(${p.blocked_commands.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![\\w-])`, 'i'),
   };
@@ -55,8 +56,14 @@ export function loadPolicy(file) {
 const collect = (v, out) => { if (typeof v === 'string') out.push(v); else if (Array.isArray(v)) v.forEach((x) => collect(x, out)); };
 
 /** Returns null if allowed, otherwise a human-readable denial reason. */
+const DESKTOP_INPUT_TOOLS = new Set([
+  'desktop_mouse_move', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_scroll',
+  'desktop_keyboard_type', 'desktop_keyboard_press', 'desktop_window_focus', 'desktop_control_start',
+]);
+
 export function check(policy, tool, args = {}) {
   if (policy.blocked_tools.includes(tool)) return `tool ${tool} is disabled by policy`;
+  if (DESKTOP_INPUT_TOOLS.has(tool) && policy.allow_desktop_input === false) return 'desktop input is disabled by policy';
 
   const paths = [];
   for (const [k, v] of Object.entries(args)) if (PATH_KEYS.test(k)) collect(v, paths);

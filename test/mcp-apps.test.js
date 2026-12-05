@@ -1,0 +1,135 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { DESKTOP_UI_URI, pngDimensions } from '../lib/desktop-result.js';
+
+const PORT = 18770, BASE = `http://127.0.0.1:${PORT}`;
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rmcp-apps-'));
+const dbPath = path.join(tmp, 'g.db');
+const env = { ...process.env, RMCP_DB: dbPath };
+const procs = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const admin = (...a) => execFileSync('node', ['gateway/admin.js', ...a], { env, encoding: 'utf8' });
+const grab = (out, k) => new RegExp(`${k}:\\s+(\\S+)`).exec(out)[1];
+const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../gateway/mcp-apps/test-preview.png');
+
+let clientTok, adminTok, devSecret, agent, sid;
+
+function startAgent(secret = devSecret, id = 'dev1') {
+  const cfg = path.join(tmp, `${id}.json`);
+  fs.writeFileSync(cfg, JSON.stringify({ gateway: `ws://127.0.0.1:${PORT}/device`, device_id: id, device_secret: secret }), { mode: 0o600 });
+  const p = spawn('node', ['agent/agent.js', '--config', cfg, '--mock'], { stdio: 'pipe' });
+  procs.push(p); return p;
+}
+
+async function rpc(method, params, { token = clientTok, session = sid } = {}) {
+  const r = await fetch(`${BASE}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+      ...(token ? { authorization: `Bearer ${token}` } : {}), ...(session ? { 'mcp-session-id': session } : {}) },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  return { status: r.status, headers: r.headers, body: await r.json().catch(() => null) };
+}
+
+before(async () => {
+  clientTok = grab(admin('client-create', 'tester'), 'client_token');
+  adminTok = grab(admin('client-create', 'root', '--admin'), 'client_token');
+  devSecret = grab(admin('device-create', 'dev1'), 'device_secret');
+  procs.push(spawn('node', ['gateway/server.js', '--port', String(PORT), '--db', dbPath], { stdio: 'pipe' }));
+  for (let i = 0; i < 50; i++) { try { if ((await fetch(`${BASE}/health`)).ok) break; } catch {} await sleep(100); }
+});
+after(() => { procs.forEach((p) => p.kill()); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+test('initialize advertises resources and MCP Apps UI', async () => {
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } }, { session: null });
+  assert.equal(init.status, 200);
+  sid = init.headers.get('mcp-session-id'); assert.ok(sid);
+  const caps = init.body.result.capabilities;
+  assert.equal(caps.tools.listChanged, false);
+  assert.equal(caps.resources.listChanged, false);
+  assert.deepEqual(caps.extensions['io.modelcontextprotocol/ui'].mimeTypes, ['text/html;profile=mcp-app']);
+});
+
+test('resources/list and resources/read serve the viewer', async () => {
+  const list = await rpc('resources/list');
+  assert.equal(list.status, 200);
+  const res = list.body.result.resources.find((r) => r.uri === DESKTOP_UI_URI);
+  assert.ok(res, 'viewer resource is listed');
+  assert.equal(res.mimeType, 'text/html;profile=mcp-app');
+
+  const read = await rpc('resources/read', { uri: DESKTOP_UI_URI });
+  const doc = read.body.result.contents[0];
+  assert.equal(doc.mimeType, 'text/html;profile=mcp-app');
+  assert.match(doc.text, /id="desktop-viewer"/);
+  assert.match(doc.text, /id="screen"/);
+  assert.match(doc.text, /刷新截图/);
+
+  const missing = await rpc('resources/read', { uri: 'ui://nope' });
+  assert.equal(missing.body.error.code, -32602);
+});
+
+test('preview_screenshot is bound to the viewer and returns the fixed test image', async () => {
+  const tools = (await rpc('tools/list')).body.result.tools;
+  const preview = tools.find((t) => t.name === 'preview_screenshot');
+  const shot = tools.find((t) => t.name === 'desktop_screenshot');
+  assert.equal(preview._meta.ui.resourceUri, DESKTOP_UI_URI);
+  assert.equal(preview._meta['openai/outputTemplate'], DESKTOP_UI_URI);
+  assert.equal(shot._meta.ui.resourceUri, DESKTOP_UI_URI);
+
+  const r = await rpc('tools/call', { name: 'preview_screenshot', arguments: {} });
+  assert.equal(r.status, 200);
+  const result = r.body.result;
+  assert.equal(result.structuredContent.status, 'ok');
+  assert.equal(result.structuredContent.source, 'fixed_test');
+  assert.equal(result.structuredContent.width, 480);
+  assert.equal(result.structuredContent.height, 270);
+  assert.match(result.structuredContent.captured_at, /\+08:00$/);
+  const img = result.content.find((c) => c.type === 'image');
+  const fixture = fs.readFileSync(FIXTURE);
+  assert.equal(img.mimeType, 'image/png');
+  assert.equal(img.data, fixture.toString('base64'));
+  assert.equal(result._meta.screenshot.data, img.data);
+  assert.equal(pngDimensions(Buffer.from(img.data, 'base64')).width, 480);
+  assert.match(result.content[0].text, /not a live desktop capture/i);
+});
+
+test('desktop_screenshot reports offline when no agent is connected', async () => {
+  const r = await rpc('tools/call', { name: 'desktop_screenshot', arguments: { device_id: 'dev1' } });
+  assert.equal(r.body.result.structuredContent.status, 'offline');
+  assert.equal(r.body.result.structuredContent.device_id, 'dev1');
+  assert.equal(r.body.result.isError, true);
+  assert.ok(!r.body.result.content.some((c) => c.type === 'image'));
+  assert.match(r.body.result.content[0].text, /电脑离线/);
+});
+
+test('desktop_screenshot with a mock agent returns the fixture image', async () => {
+  agent = startAgent();
+  for (let i = 0; i < 40; i++) {
+    const devs = JSON.parse((await rpc('tools/call', { name: 'devices_list' })).body.result.content[0].text);
+    if (devs.find((d) => d.device_id === 'dev1')?.status === 'online') break;
+    await sleep(100);
+  }
+  await rpc('tools/call', { name: 'device_select', arguments: { device_id: 'dev1' } });
+  const r = await rpc('tools/call', { name: 'desktop_screenshot', arguments: {} });
+  const result = r.body.result;
+  assert.equal(result.structuredContent.status, 'ok');
+  assert.equal(result.structuredContent.device_id, 'dev1');
+  assert.equal(result.structuredContent.source, 'mock');
+  const img = result.content.find((c) => c.type === 'image');
+  assert.equal(img.data, fs.readFileSync(FIXTURE).toString('base64'));
+  assert.equal(result._meta.screenshot.data, img.data);
+});
+
+test('audit logs do not contain screenshot bytes', () => {
+  const db = new DatabaseSync(dbPath);
+  const rows = db.prepare('SELECT * FROM audit_logs').all();
+  assert.ok(rows.some((r) => r.tool === 'preview_screenshot' && r.status === 'success'));
+  const blob = JSON.stringify(rows);
+  assert.ok(!blob.includes(fs.readFileSync(FIXTURE).toString('base64')));
+  assert.ok(!blob.includes('image_data_url'));
+  assert.ok(!/iVBOR/.test(blob));
+});
