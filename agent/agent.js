@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { loadPolicy, check } from './policy.js';
 import { resolveBackend } from './backends.js';
+import { desktopConn } from './desktop/index.js';
 
 const PROTOCOL_VERSION = 1;
 const PING_MS = Number(process.env.RMCP_PING_MS) || 20_000;
@@ -195,6 +196,8 @@ async function startBuiltin() {
     conn = await connectStdio(command, () => { log('ERROR', 'local MCP server exited'); process.exit(1); }); // supervisor restarts us
   }
   slots.set('desktop-commander', { name: 'desktop-commander', builtin: true, template: 'builtin', prefix: '', status: 'running', tools: await conn.listTools(), defaultDisabled: [], enabledPref: null, conn });
+  const desk = desktopConn({ mock: has('mock') });
+  slots.set('desktop', { name: 'desktop', builtin: true, template: 'builtin', prefix: '', status: 'running', tools: await desk.listTools(), defaultDisabled: [], enabledPref: null, conn: desk });
   rebuild();
 }
 

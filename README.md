@@ -111,3 +111,21 @@ Single gateway instance (no HA), SQLite only, no per-operation human approval, O
 
 ## License
 MIT — see [LICENSE](LICENSE). Provided as is; running an agent that executes commands on your machine is your responsibility (see docs/SECURITY.md).
+
+## ChatGPT screenshot preview and desktop control
+
+Connect ChatGPT to your gateway's MCP endpoint (for example, `https://mcp.example.com/mcp`), then refresh the app tools.
+
+- To show the fixed test image without accessing a device, call `show_desktop_screenshot` with `test_image: true`.
+- To show the actual desktop, call `show_desktop_screenshot` once, with a paired Linux X11 device selected or explicitly specified. The widget renders the screenshot. Use `desktop_screenshot` for programmatic capture without mounting a widget.
+- Remote mouse, keyboard, and focus tools are separate from the read-only screenshot viewer. `desktop_control_stop` pauses input; `desktop_control_start` starts a new 20-step session. Wayland, Windows, and macOS input adapters remain stubs.
+
+Build the widget with `npm run build:viewer` (also runs first in `npm test`). The gateway needs the generated `apps/desktop-viewer/dist/viewer.html`. Do not log screenshot bytes or typed text.
+
+### Mobile screenshot viewer
+
+The widget is read-only. It shows the image, resolution, and three actions: enlarge/collapse, refresh, and download. Tap the image or **放大** to enlarge within the chat; **缩回** always collapses it. Pinch and pan never send input to the computer. Existing separate MCP desktop actions remain available as data-only tools. In-card refresh and download share a component-only data tool without a UI binding, so they do not request a second screenshot card.
+
+**下载原图** requests a fresh, full-width PNG and issues a three-minute, single-use HTTPS browser handoff. The secret stays in widget-only metadata and the link fragment, not screenshot URLs in model-visible output, access logs, or a public directory. The browser page uses a same-origin POST to return an attachment and consumes the secret; there is no disk persistence or external image host. The server uses a bounded memory cache and drops expired entries. Open the link only for the intended user, as a bearer link can be used by anyone who obtains it before expiry.
+
+Refresh the tools in your ChatGPT connection after deploying a new widget version, then call the screenshot tool in a fresh message. Only `show_desktop_screenshot` mounts a screenshot card; `desktop_screenshot` and diagnostic tools return data only. The gateway still serves older recorded viewer URIs so historical cards do not fail just because the viewer was upgraded.

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>桌面截图</title>
+<link rel="stylesheet" href="./style.css">
+<body>
+<main id="desktop-viewer">
+  <div class="bar">
+    <p id="meta" aria-live="polite"></p>
+    <button id="fit" type="button" hidden>适应</button>
+    <button id="zoom" type="button" aria-label="切换放大" disabled>放大</button>
+    <button id="refresh" type="button" aria-label="刷新截图" disabled>刷新</button>
+    <button id="download" type="button" disabled>下载原图</button>
+    <a id="save" target="_blank" rel="noopener noreferrer" hidden>打开浏览器下载</a>
+  </div>
+  <div id="stage" class="stage">
+    <p id="placeholder">正在加载截图…</p>
+    <img id="screen" alt="桌面截图，点击放大" draggable="false" hidden>
+  </div>
+  <p id="status" role="status">正在连接 ChatGPT…</p>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
