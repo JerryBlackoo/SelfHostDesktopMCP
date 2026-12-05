@@ -35,11 +35,11 @@ export function which(cmd, env) {
   return null;
 }
 
-export function run(cmd, args, { env, timeout = 20_000 } = {}) {
+export function run(cmd, args, { env, timeout = 20_000, operation = path.basename(cmd), failureCode = 'CAPTURE_FAILED' } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const out = [], err = [];
-    const timer = setTimeout(() => { p.kill('SIGKILL'); reject(Object.assign(new Error('capture timed out'), { code: 'TIMEOUT' })); }, timeout);
+    const timer = setTimeout(() => { p.kill('SIGKILL'); reject(Object.assign(new Error(operation + ' timed out'), { code: 'TIMEOUT' })); }, timeout);
     p.stdout.on('data', (d) => out.push(d));
     p.stderr.on('data', (d) => err.push(d));
     p.on('error', (e) => { clearTimeout(timer); reject(e); });
@@ -47,7 +47,7 @@ export function run(cmd, args, { env, timeout = 20_000 } = {}) {
       clearTimeout(timer);
       const stdout = Buffer.concat(out);
       const stderr = Buffer.concat(err).toString('utf8');
-      if (code !== 0) reject(Object.assign(new Error((stderr || `${cmd} exited ${code}`).slice(0, 200)), { code: 'CAPTURE_FAILED' }));
+      if (code !== 0) reject(Object.assign(new Error((stderr || `${cmd} exited ${code}`).slice(0, 200)), { code: failureCode }));
       else resolve(stdout);
     });
   });

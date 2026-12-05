@@ -105,11 +105,12 @@ test('only the dedicated show tool mounts a card; the fixed fixture is still ava
   assert.equal(result.structuredContent.width, 480);
   assert.equal(result.structuredContent.height, 270);
   assert.match(result.structuredContent.captured_at, /\+08:00$/);
-  const img = result.content.find((c) => c.type === 'image');
+  assert.ok(!result.content.some(c => c.type === 'image'));
+  assert.equal(result.structuredContent.image_data_url, undefined);
+  const img = result._meta.screenshot;
   const fixture = fs.readFileSync(FIXTURE);
   assert.equal(img.mimeType, 'image/png');
   assert.equal(img.data, fixture.toString('base64'));
-  assert.equal(result._meta.screenshot.data, img.data);
   assert.equal(pngDimensions(Buffer.from(img.data, 'base64')).width, 480);
   assert.match(result.content[0].text, /not a live desktop capture/i);
 });
@@ -158,6 +159,16 @@ test('show tool captures a single image for its viewer without model-visible ima
   assert.equal(result.structuredContent.device_id,'dev1');
   assert.ok(!result.content.some(c=>c.type==='image'));
   assert.equal(result._meta.screenshot.data,fs.readFileSync(FIXTURE).toString('base64'));
+});
+
+test('model-only and dual screenshot outputs never duplicate bytes into structured fields', async () => {
+  for (const target of ['model','both']) {
+    const {body}=await rpc('tools/call',{name:'desktop_screenshot',arguments:{device_id:'dev1',target}});
+    const r=body.result;
+    assert.equal(r.structuredContent.image_data_url,undefined);
+    assert.equal(r.content.filter(c=>c.type==='image').length,1);
+    assert.equal(Boolean(r._meta.screenshot),target==='both');
+  }
 });
 
 test('authorized PNG handoff is private and can be redeemed exactly once', async () => {

@@ -67,10 +67,10 @@ export const VIEWER_REFRESH_TOOL = {
   _meta: { ui: { visibility: ['app'] } },
 };
 
-export function handlePreviewScreenshot() {
+export function handlePreviewScreenshot(target = 'model') {
   const image = fs.readFileSync(TEST_PNG);
   const { width, height } = pngDimensions(image);
-  return screenshotResult({
+  return enrichDeviceResult(screenshotResult({
     status: 'ok',
     source: 'fixed_test',
     tool: 'preview_screenshot',
@@ -80,7 +80,7 @@ export function handlePreviewScreenshot() {
     captured_at: shanghaiNow(),
     mime_type: 'image/png',
     image,
-  });
+  }), { target });
 }
 
 export async function handleDesktopScreenshot(deps, ctx, args = {}) {
@@ -114,7 +114,7 @@ export async function handleDesktopScreenshot(deps, ctx, args = {}) {
   if (Number.isFinite(quality)) forward.quality = quality;
   try {
     const result = await relay(deviceId, 'tools/call', { name: 'desktop_screenshot', arguments: forward }, 45_000);
-    return enrichDeviceResult(result, { device_id: deviceId, device_name: info.name, uiOnly: args.target === 'ui' });
+    return enrichDeviceResult(result, { device_id: deviceId, device_name: info.name, target: args.target });
   } catch (e) {
     if (e instanceof RelayError && e.code === 'DEVICE_OFFLINE') {
       return screenshotResult({
@@ -133,36 +133,21 @@ export async function handleDesktopScreenshot(deps, ctx, args = {}) {
   }
 }
 
-function enrichDeviceResult(result, { device_id, device_name, uiOnly }) {
-  const sc = {
-    ...(result?.structuredContent ?? {}),
-    device_id,
-    device_name,
-    tool: 'desktop_screenshot',
-    source: result?.structuredContent?.source ?? 'device',
-  };
-  const imageItem = Array.isArray(result?.content) ? result.content.find((c) => c.type === 'image') : null;
-  const metaShot = result?._meta?.screenshot ?? (imageItem ? { mimeType: imageItem.mimeType, data: imageItem.data } : null);
-  // Widget polling does not need to send image bytes to the model or duplicate
-  // them in structuredContent. Keep diagnostics and device scope unchanged.
-  if (uiOnly) {
-    const fallback = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(sc.image_data_url ?? '');
-    const shot = metaShot?.data ? metaShot : (fallback ? { mimeType: fallback[1], data: fallback[2] } : null);
-    delete sc.image_data_url;
-    return {
-      content: (result?.content ?? []).filter((c) => c.type !== 'image'),
-      structuredContent: sc,
-      _meta: { ...(result?._meta ?? {}), ...(shot ? { screenshot: shot } : {}) },
-      isError: !!result?.isError,
-    };
-  }
-  if (metaShot?.data && !sc.image_data_url) sc.image_data_url = `data:${metaShot.mimeType || 'image/png'};base64,${metaShot.data}`;
-  return {
-    content: result?.content ?? [],
-    structuredContent: sc,
-    _meta: { ...(result?._meta ?? {}), ...(metaShot ? { screenshot: metaShot } : {}) },
-    isError: !!result?.isError,
-  };
+function enrichDeviceResult(result, { device_id, device_name, target = 'both' }) {
+  const sc = { ...(result?.structuredContent ?? {}), ...(device_id ? { device_id, device_name, tool: 'desktop_screenshot' } : {}) };
+  const content = Array.isArray(result?.content) ? result.content : [];
+  const image = content.find((c) => c.type === 'image');
+  const meta = { ...(result?._meta ?? {}) };
+  const old = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(sc.image_data_url ?? '');
+  const shot = meta.screenshot?.data ? meta.screenshot : image?.data
+    ? { mimeType: image.mimeType, data: image.data }
+    : old ? { mimeType: old[1], data: old[2] } : null;
+  delete sc.image_data_url;
+  delete meta.screenshot;
+  if (target !== 'model' && shot) meta.screenshot = shot;
+  const output = content.filter(c => c.type !== 'image');
+  if (target !== 'ui' && shot) output.push({ type: 'image', ...shot });
+  return { content: output, structuredContent: sc, _meta: meta, isError: !!result?.isError };
 }
 
 const ACTION = (name, description, properties, required, { readOnly = false } = {}) => ({

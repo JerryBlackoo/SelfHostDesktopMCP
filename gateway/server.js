@@ -7,6 +7,7 @@ import { createOAuth } from './oauth.js';
 import { createPairing } from './pairing.js';
 import { createWeb } from './web.js';
 import { listAppResources, readAppResource } from './mcp-apps/resources.js';
+import { stripForwardedPresentation } from './mcp-apps/presentation.js';
 import { createScreenshotDownloads } from './mcp-apps/screenshot-download.js';
 import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, SHOW_DESKTOP_SCREENSHOT_TOOL, VIEWER_REFRESH_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
 
@@ -157,7 +158,7 @@ function resolveDevice(ctx, args) {
 
 // every routed tool accepts an optional device_id, so clients that do not keep a session still work
 const withDeviceId = (t) => ({
-  ...t,
+  ...stripForwardedPresentation(t),
   inputSchema: { ...t.inputSchema, type: 'object', properties: { ...(t.inputSchema?.properties ?? {}),
     device_id: { type: 'string', description: 'Target device (see devices_list). Optional if one was chosen with device_select.' } } },
 });
@@ -177,6 +178,7 @@ async function handleRpc(ctx, msg) {
     case 'resources/list': return { resources: listAppResources() };
     case 'resources/read': {
       const body = readAppResource(params.uri, cfg.publicUrl);
+      log('INFO', 'resources/read desktop-viewer ' + (body ? 'hit' : 'miss'));
       if (!body) throw rpcError(-32602, `Unknown resource: ${String(params.uri ?? '').slice(0, 80)}`);
       return body;
     }
@@ -192,6 +194,13 @@ async function callTool(ctx, params, rpcId) {
   const t0 = Date.now();
   let tool = params.name, args = params.arguments ?? {};
   let deviceId = null, status = 'success', errCode = null, request_id = null, detail = null;
+  const track = (result) => {
+    if (result?.isError) {
+      status = 'error';
+      errCode = result.structuredContent?.error_code ?? result.structuredContent?.error?.code ?? 'TOOL_ERROR';
+    }
+    return result;
+  };
   try {
     if (tool === 'tool_call') { // unwrap: from here on this is an ordinary call of the inner tool (and is audited as such)
       const inner = typeof args.name === 'string' ? args.name : '';
@@ -200,7 +209,7 @@ async function callTool(ctx, params, rpcId) {
       tool = inner; args = { ...innerArgs, ...(args.device_id ? { device_id: args.device_id } : {}) };
     }
     if (tool === 'preview_screenshot') return handlePreviewScreenshot();
-    if (tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name && args.test_image === true) return handlePreviewScreenshot();
+    if (tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name && args.test_image === true) return handlePreviewScreenshot('ui');
     if (tool === 'desktop_screenshot' || tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name || tool === VIEWER_REFRESH_TOOL.name) {
       const showing = tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name;
       const inViewer = tool === VIEWER_REFRESH_TOOL.name;
@@ -209,15 +218,17 @@ async function callTool(ctx, params, rpcId) {
         max_width: exportPng ? 4096 : 1800, ...(exportPng ? {} : { quality: 85 }) } : showing
         ? { device_id: args.device_id, monitor_id: args.monitor_id, target: 'ui', format: 'jpeg', max_width: 1800, quality: 85 }
         : args;
+      deviceId = resolveDevice(ctx, input);
       const shot = await handleDesktopScreenshot({ resolveDevice, relay, listDevices, RelayError }, ctx, input);
       if (exportPng && !shot.isError) {
         const download = screenshotDownloads.issue(shot);
         if (download) shot._meta.download = download;
       }
-      return shot;
+      return track(shot);
     }
     if (DESKTOP_ACTION_NAMES.has(tool)) {
-      return handleDesktopAction({ resolveDevice, relay, listDevices, RelayError }, ctx, tool, args);
+      deviceId = resolveDevice(ctx, args);
+      return track(stripForwardedPresentation(await handleDesktopAction({ resolveDevice, relay, listDevices, RelayError }, ctx, tool, args)));
     }
     if (tool === 'devices_list') {
       return { content: [{ type: 'text', text: JSON.stringify(listDevices(), null, 2) }] };
@@ -240,7 +251,7 @@ async function callTool(ctx, params, rpcId) {
       if (typeof args.name === 'string' && args.name) {
         const t = dev.tools.find((x) => x.name === args.name);
         if (!t) throw new RelayError('UNKNOWN_TOOL', `No tool ${args.name.slice(0, 80)} on ${deviceId}`);
-        return { content: [{ type: 'text', text: JSON.stringify(t, null, 2) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(stripForwardedPresentation(t), null, 2) }] };
       }
       // a tool belongs to the added server whose prefix it carries, otherwise to the built-in one
       const extra = dev.backends.filter((b) => b.prefix && b.status === 'running');
@@ -263,7 +274,7 @@ async function callTool(ctx, params, rpcId) {
     const timeout = Number.isFinite(wanted) ? Math.min(Math.max(cfg.callTimeoutMs, wanted + 5000), 300000) : cfg.callTimeoutMs;
     const promise = relay(deviceId, 'tools/call', { name: tool, arguments: forwardArgs }, timeout);
     const result = await promise;
-    return result;
+    return track(stripForwardedPresentation(result));
   } catch (e) {
     if (!(e instanceof RelayError) && !e.code) throw e;
     status = 'error'; errCode = e.code; request_id = e.request_id ?? null;
