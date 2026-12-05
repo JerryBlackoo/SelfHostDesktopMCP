@@ -114,13 +114,13 @@ MIT — see [LICENSE](LICENSE). Provided as is; running an agent that executes c
 
 ## ChatGPT screenshot preview and desktop control
 
-The gateway advertises an MCP Apps UI at `ui://remote-desktop/viewer-v4.html`. After connecting ChatGPT to `https://mcp.powershareev.com/mcp`, refresh the tool list and:
+Connect ChatGPT to your gateway's MCP endpoint (for example, `https://mcp.example.com/mcp`), then refresh the app tools.
 
-1. Call `preview_screenshot` in a new web chat. The widget should show a fixed 480×270 test card (not a live desktop). Accept this only if you can see the image in the component.
-2. Call `desktop_screenshot` to capture the selected device (Linux X11). The same widget shows the image, resolution, and time. Failures display 电脑离线, 没有图形会话, or 图片太大.
-3. Click the live screenshot in the widget to send a normalized mouse click. Use the keyboard icon to type. A play icon refreshes about once per second (capped). `desktop_control_stop` pauses input; `desktop_control_start` starts a new 20-step session.
+- To show the fixed test image without accessing a device, call `show_desktop_screenshot` with `test_image: true`.
+- To show the actual desktop, call `show_desktop_screenshot` once, with a paired Linux X11 device selected or explicitly specified. The widget renders the screenshot. Use `desktop_screenshot` for programmatic capture without mounting a widget.
+- Remote mouse, keyboard, and focus tools are separate from the read-only screenshot viewer. `desktop_control_stop` pauses input; `desktop_control_start` starts a new 20-step session. Wayland, Windows, and macOS input adapters remain stubs.
 
-Build the widget with `npm run build:viewer` (also runs first in `npm test`). The gateway needs the built `apps/desktop-viewer/dist/viewer.html`. Do not log screenshot bytes or typed text. Wayland, Windows, and macOS adapters are stubs for a later release.
+Build the widget with `npm run build:viewer` (also runs first in `npm test`). The gateway needs the generated `apps/desktop-viewer/dist/viewer.html`. Do not log screenshot bytes or typed text.
 
 ### Mobile screenshot viewer
 
