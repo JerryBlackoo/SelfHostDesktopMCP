@@ -67,20 +67,37 @@ test('resources/list and resources/read serve the viewer', async () => {
   assert.match(doc.text, /id="desktop-viewer"/);
   assert.match(doc.text, /id="screen"/);
   assert.match(doc.text, /刷新截图/);
+  assert.match(doc.text, /正在加载截图/);
+  assert.deepEqual(doc._meta['openai/ui'].availableDisplayModes, ['inline']);
+  assert.doesNotMatch(doc.text, /id="(?:control|kbd-toggle|fullscreen)"/);
+  // The served bundle (not just the source template) must contain every
+  // required control or its initialization aborts before the host handshake.
+  for (const id of ['refresh', 'zoom', 'download', 'save']) {
+    assert.ok(doc.text.includes('id="' + id + '"'), 'missing viewer control: ' + id);
+  }
+  assert.doesNotMatch(doc.text, /(?:src|href)="\.\/(?:app\.js|style\.css)"/);
 
+
+  for (const uri of ['ui://remote-desktop/viewer.html', 'ui://remote-desktop/viewer-v2.html', 'ui://remote-desktop/viewer-v3.html']) {
+    const old = (await rpc('resources/read',{uri})).body.result.contents[0];
+    assert.equal(old.uri, uri);
+    assert.equal(old.text, doc.text);
+  }
   const missing = await rpc('resources/read', { uri: 'ui://nope' });
   assert.equal(missing.body.error.code, -32602);
 });
 
-test('preview_screenshot is bound to the viewer and returns the fixed test image', async () => {
+test('only the dedicated show tool mounts a card; the fixed fixture is still available', async () => {
   const tools = (await rpc('tools/list')).body.result.tools;
-  const preview = tools.find((t) => t.name === 'preview_screenshot');
-  const shot = tools.find((t) => t.name === 'desktop_screenshot');
-  assert.equal(preview._meta.ui.resourceUri, DESKTOP_UI_URI);
-  assert.equal(preview._meta['openai/outputTemplate'], DESKTOP_UI_URI);
-  assert.equal(shot._meta.ui.resourceUri, DESKTOP_UI_URI);
+  const show = tools.find((t) => t.name === 'show_desktop_screenshot');
+  assert.equal(show._meta.ui.resourceUri, DESKTOP_UI_URI);
+  assert.equal(show._meta['openai/outputTemplate'], DESKTOP_UI_URI);
+  const tool = tools.find(t => t.name === 'desktop_viewer_refresh');
+  assert.deepEqual(tool._meta.ui, { visibility:['app'] });
+  const widgetTools = tools.filter(t=>t._meta?.ui?.resourceUri);
+  assert.deepEqual(widgetTools.map(t=>t.name).sort(), ['show_desktop_screenshot']);
 
-  const r = await rpc('tools/call', { name: 'preview_screenshot', arguments: {} });
+  const r = await rpc('tools/call', { name: 'show_desktop_screenshot', arguments: {test_image:true} });
   assert.equal(r.status, 200);
   const result = r.body.result;
   assert.equal(result.structuredContent.status, 'ok');
@@ -88,11 +105,12 @@ test('preview_screenshot is bound to the viewer and returns the fixed test image
   assert.equal(result.structuredContent.width, 480);
   assert.equal(result.structuredContent.height, 270);
   assert.match(result.structuredContent.captured_at, /\+08:00$/);
-  const img = result.content.find((c) => c.type === 'image');
+  assert.ok(!result.content.some(c => c.type === 'image'));
+  assert.equal(result.structuredContent.image_data_url, undefined);
+  const img = result._meta.screenshot;
   const fixture = fs.readFileSync(FIXTURE);
   assert.equal(img.mimeType, 'image/png');
   assert.equal(img.data, fixture.toString('base64'));
-  assert.equal(result._meta.screenshot.data, img.data);
   assert.equal(pngDimensions(Buffer.from(img.data, 'base64')).width, 480);
   assert.match(result.content[0].text, /not a live desktop capture/i);
 });
@@ -124,10 +142,60 @@ test('desktop_screenshot with a mock agent returns the fixture image', async () 
   assert.equal(result._meta.screenshot.data, img.data);
 });
 
+test('widget-only screenshot keeps image bytes out of model-visible fields', async () => {
+  const { body } = await rpc('tools/call', { name: 'desktop_screenshot', arguments: { device_id: 'dev1', target: 'ui' } });
+  const r = body.result;
+  assert.equal(r.structuredContent.status, 'ok');
+  assert.ok(r.structuredContent.frame_id);
+  assert.equal(r.structuredContent.image_data_url, undefined);
+  assert.ok(!r.content.some((c) => c.type === 'image'));
+  assert.equal(r._meta.screenshot.data, fs.readFileSync(FIXTURE).toString('base64'));
+});
+
+test('show tool captures a single image for its viewer without model-visible image bytes', async () => {
+  const { body } = await rpc('tools/call', {name:'show_desktop_screenshot',arguments:{device_id:'dev1'}});
+  const result=body.result;
+  assert.equal(result.structuredContent.status,'ok');
+  assert.equal(result.structuredContent.device_id,'dev1');
+  assert.ok(!result.content.some(c=>c.type==='image'));
+  assert.equal(result._meta.screenshot.data,fs.readFileSync(FIXTURE).toString('base64'));
+});
+
+test('model-only and dual screenshot outputs never duplicate bytes into structured fields', async () => {
+  for (const target of ['model','both']) {
+    const {body}=await rpc('tools/call',{name:'desktop_screenshot',arguments:{device_id:'dev1',target}});
+    const r=body.result;
+    assert.equal(r.structuredContent.image_data_url,undefined);
+    assert.equal(r.content.filter(c=>c.type==='image').length,1);
+    assert.equal(Boolean(r._meta.screenshot),target==='both');
+  }
+});
+
+test('authorized PNG handoff is private and can be redeemed exactly once', async () => {
+  const { body } = await rpc('tools/call', { name: 'desktop_viewer_refresh', arguments: { device_id: 'dev1', download: true } });
+  const result = body.result;
+  assert.equal(result.structuredContent.status, 'ok');
+  assert.equal(result.structuredContent.download, undefined);
+  const link = new URL(result._meta.download.url);
+  assert.equal(link.origin, BASE);
+  const page = await fetch(link);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('cache-control'), /no-store/);
+  assert.ok(!(await page.text()).includes(link.hash.slice(1)));
+  const token = link.hash.slice(1);
+  const request = origin => fetch(link, { method:'POST', headers:{ origin, 'content-type':'application/x-www-form-urlencoded' }, body:new URLSearchParams({code:token}) });
+  assert.equal((await request('http://bad.test')).status, 403);
+  const [a,b] = await Promise.all([request(BASE),request(BASE)]);
+  assert.deepEqual([a.status,b.status].sort(),[200,404]);
+  const file = a.status===200?a:b;
+  assert.match(file.headers.get('content-disposition'),/attachment/);
+  assert.deepEqual(Buffer.from(await file.arrayBuffer()),fs.readFileSync(FIXTURE));
+});
+
 test('audit logs do not contain screenshot bytes', () => {
   const db = new DatabaseSync(dbPath);
   const rows = db.prepare('SELECT * FROM audit_logs').all();
-  assert.ok(rows.some((r) => r.tool === 'preview_screenshot' && r.status === 'success'));
+  assert.ok(rows.some((r) => r.tool === 'show_desktop_screenshot' && r.status === 'success'));
   const blob = JSON.stringify(rows);
   assert.ok(!blob.includes(fs.readFileSync(FIXTURE).toString('base64')));
   assert.ok(!blob.includes('image_data_url'));

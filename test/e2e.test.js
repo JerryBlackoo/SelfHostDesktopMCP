@@ -60,7 +60,7 @@ test('initialize + tools/list + select + call relays to device', async () => {
 
   const list = await rpc('tools/list');
   const names = list.body.result.tools.map((t) => t.name);
-  assert.deepEqual(names.sort(), ['desktop_control_start', 'desktop_control_stop', 'desktop_display_info', 'desktop_keyboard_press', 'desktop_keyboard_type', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_move', 'desktop_mouse_scroll', 'desktop_screenshot', 'desktop_window_focus', 'desktop_windows_list', 'device_select', 'devices_list', 'echo', 'preview_screenshot', 'tool_call', 'tools_list'], 'default list = meta tools + built-in snapshot');
+  assert.deepEqual(names.sort(), ['desktop_control_start', 'desktop_control_stop', 'desktop_display_info', 'desktop_keyboard_press', 'desktop_keyboard_type', 'desktop_mouse_click', 'desktop_mouse_drag', 'desktop_mouse_move', 'desktop_mouse_scroll', 'desktop_screenshot', 'desktop_viewer_refresh', 'desktop_window_focus', 'desktop_windows_list', 'device_select', 'devices_list', 'echo', 'preview_screenshot', 'show_desktop_screenshot', 'tool_call', 'tools_list'], 'default list = meta tools + built-in snapshot');
 
   const devs = JSON.parse((await rpc('tools/call', { name: 'devices_list' })).body.result.content[0].text);
   assert.equal(devs[0].status, 'online');

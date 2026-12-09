@@ -1,249 +1,130 @@
-const STATUS = {
-  offline: '电脑离线',
-  no_display: '没有图形会话',
-  too_large: '图片太大',
-  error: '截图失败',
-  stopped: '远程控制已停止',
-  rejected: '请重新截图后再操作',
-};
+import { createViewer } from './modules/image-viewer.js';
+import { bridge } from './modules/host-bridge.js';
 
-const $ = (id) => document.getElementById(id);
-let rpcId = 1;
-const pending = new Map();
-let liveTimer = null;
-let liveFrames = 0;
-const LIVE_MS = 1000;
-const LIVE_MAX_FRAMES = 60;
-
-function formatTime(iso) {
-  if (!iso) return '';
-  try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    const text = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit',
-      hourCycle: 'h23',
-    }).format(d).replace(/\//g, '-');
-    return `${text} (Asia/Shanghai)`;
-  } catch {
-    return String(iso);
+const $ = id => document.getElementById(id);
+const stage = $('stage'), img = $('screen'), status = $('status');
+const scaleOutput = {set textContent(text) { $('fit').textContent = '适应 · ' + text; }};
+const viewer = createViewer(stage,img,scaleOutput);
+let frame, selectedDevice, fixture=false, busy=false, dead=false, large=false;
+let download, expiryTimer, lastTap=0, pinching=false;
+const pointers=new Map();
+function pending(message){status.textContent=message;if(!frame)$('placeholder').textContent=message}
+function buttons(){
+  $('fit').hidden=!large;$('zoom').disabled=!frame;
+  $('zoom').textContent=large?'缩回':'放大';
+  $('zoom').setAttribute('aria-expanded',String(large));
+  $('refresh').disabled=busy||!selectedDevice||fixture;
+  $('download').disabled=busy||fixture||!selectedDevice||!frame;
+}
+function setLarge(open,{reset=true}={}){
+  large=open;stage.dataset.large=String(open);buttons();
+  if(reset)requestAnimationFrame(()=>{if(large!==open)return;viewer.fit();if(open)viewer.zoom(viewer.scale*1.45);});
+}
+function forgetDownload(){
+  clearTimeout(expiryTimer);download=null;
+  $('save').hidden=true;$('save').removeAttribute('href');delete $('save').dataset.useBrowser;
+}
+function shotSource(r){
+  const v=r?._meta?.screenshot??r?.content?.find?.(c=>c.type==='image');
+  const src=v?.data?'data:'+v.mimeType+';base64,'+v.data:r?.structuredContent?.image_data_url;
+  return typeof src==='string'&&/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(src)?src:null;
+}
+function receive(r){
+  const s=r?.structuredContent??{}, src=shotSource(r);
+  if(s.device_id)selectedDevice=s.device_id;
+  if(!src||r?.isError||s.status&&s.status!=='ok'){
+    pending(s.message||({offline:'电脑离线',no_display:'没有图形会话',too_large:'原图超过体积限制'})[s.status]||'未收到截图，请刷新重试。');
+    buttons();return false;
   }
-}
-
-function imageFromResult(result) {
-  const meta = result?._meta?.screenshot;
-  if (meta?.data) return `data:${meta.mimeType || 'image/png'};base64,${meta.data}`;
-  const url = result?.structuredContent?.image_data_url;
-  if (typeof url === 'string' && url.startsWith('data:')) return url;
-  const img = Array.isArray(result?.content) ? result.content.find((c) => c.type === 'image') : null;
-  if (img?.data) return `data:${img.mimeType || 'image/png'};base64,${img.data}`;
-  return null;
-}
-
-function render(result) {
-  if (!result) return;
-  const sc = result.structuredContent ?? {};
-  const src = imageFromResult(result);
-  const status = sc.status || (result.isError ? 'error' : (src ? 'ok' : 'waiting'));
-  const msg = sc.message || STATUS[status] || (status === 'waiting' ? '等待截图…' : null);
-
-  const label = status === 'ok'
-    ? (sc.source === 'fixed_test' ? '固定测试图 · 非实时桌面' : (sc.device_name || sc.device_id || '远程桌面'))
-    : (msg || '等待截图…');
-  const state = status === 'ok' ? (sc.source === 'fixed_test' ? 'test' : 'ok') : (status === 'waiting' ? 'wait' : 'err');
-  $('status').textContent = label;
-  $('status').dataset.state = state;
-
-  const screen = $('screen');
-  const placeholder = $('placeholder');
-  if (src && status === 'ok') {
-    screen.src = src;
-    screen.hidden = false;
-    placeholder.hidden = true;
-  } else if (src) {
-    // keep previous frame on a control-result that has no new image
-    screen.hidden = false;
-    placeholder.hidden = true;
-  } else if (!screen.src) {
-    screen.hidden = true;
-    placeholder.hidden = false;
-    placeholder.textContent = msg || '等待截图…';
-  }
-
-  const bits = [];
-  if (sc.display_width && sc.display_height) bits.push(`${sc.display_width} × ${sc.display_height}`);
-  else if (sc.width && sc.height) bits.push(`${sc.width} × ${sc.height}`);
-  if (sc.mime_type) bits.push((sc.mime_type.split('/')[1] || sc.mime_type).toUpperCase());
-  if (sc.captured_at) bits.push(formatTime(sc.captured_at));
-  if (bits.length) $('meta').textContent = bits.join(' · ');
-
-  const root = $('desktop-viewer');
-  if (sc.tool) root.dataset.tool = sc.tool;
-  else if (sc.source === 'fixed_test') root.dataset.tool = 'preview_screenshot';
-  if (sc.device_id) root.dataset.deviceId = sc.device_id;
-  if (sc.frame_id) root.dataset.frameId = sc.frame_id;
-  const canClick = status === 'ok' && sc.source !== 'fixed_test' && !!root.dataset.frameId;
-  screen.classList.toggle('clickable', canClick);
-  $('refresh').disabled = false;
-}
-
-function fromOpenAi() {
-  const oai = window.openai;
-  if (!oai) return null;
-  const envelope = oai.toolResponseMetadata?.mcp_tool_result || oai.toolResponseMetadata?.call_tool_result || {};
-  if (!oai.toolOutput && !envelope.content && !envelope._meta && !envelope.structuredContent) return null;
-  return {
-    structuredContent: oai.toolOutput ?? envelope.structuredContent,
-    content: envelope.content,
-    _meta: envelope._meta || oai.toolResponseMetadata,
-    isError: envelope.isError,
+  frame={src}; fixture=s.source==='fixed_test';
+  $('meta').textContent=s.width&&s.height?s.width+' × '+s.height:'截图';
+  if(s.width>0&&s.height>0)stage.style.setProperty('--ratio',String(s.width/s.height));
+  status.textContent='';
+  img.onload=()=>{
+    stage.style.setProperty('--ratio',String(img.naturalWidth/img.naturalHeight));
+    viewer.setSize(img.naturalWidth,img.naturalHeight);
+    img.hidden=false;$('placeholder').hidden=true;
   };
+  img.src=src;if(img.complete&&img.naturalWidth)img.onload();
+  buttons();return true;
 }
+function teardown(){dead=true;forgetDownload();viewer.close();}
+const host=bridge(receive,pending,teardown,()=>{});
 
-function send(method, params) {
-  const id = rpcId++;
-  const p = new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    setTimeout(() => {
-      if (pending.has(id)) {
-        pending.delete(id);
-        reject(new Error('host request timed out'));
-      }
-    }, 45_000);
-  });
-  parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
-  return p;
+async function refresh(original=false){
+  if(busy||dead||fixture||!selectedDevice)return;
+  busy=true;forgetDownload();buttons();
+  pending(original?'正在准备高清 PNG…':'正在刷新…');
+  try{
+    const args={device_id:selectedDevice,...(original?{download:true}:{})};
+    const r=await host.call('desktop_viewer_refresh',args);
+    if(dead||!receive(r)||!original)return;
+    const result=r?._meta?.download;
+    let url;
+    try{url=new URL(result?.url)}catch{}
+    const expires=Date.parse(result?.expires_at);
+    if(!url || url.protocol!=='https:'&&!(url.protocol==='http:'&&['localhost','127.0.0.1'].includes(url.hostname))
+       || url.pathname!=='/desktop-screenshot/download' || !/^#[A-Za-z0-9_-]{43}$/.test(url.hash) || !(expires>Date.now())){
+      pending('已取得 PNG，但没生成下载链接。请重试。');return;
+    }
+    download={url:url.href,expires};
+    const link=$('save');link.href=download.url;link.hidden=false;
+    pending('原图已准备好。打开浏览器即可保存，链接三分钟内仅可使用一次。');
+    expiryTimer=setTimeout(()=>{forgetDownload();pending('下载链接已过期，请重新准备原图。')},expires-Date.now());
+  }catch(e){if(!dead)pending(e.message||'请求失败，请重试。')}
+  finally{busy=false;buttons()}
 }
-
-window.addEventListener('message', (event) => {
-  const msg = event.data;
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.id != null && pending.has(msg.id)) {
-    const { resolve, reject } = pending.get(msg.id);
-    pending.delete(msg.id);
-    if (msg.error) reject(new Error(msg.error.message || 'tool error'));
-    else resolve(msg.result ?? msg);
-    return;
+$('refresh').addEventListener('click',()=>refresh());
+$('download').addEventListener('click',()=>refresh(true));
+$('save').addEventListener('click',async e=>{
+  if(!download||download.expires<=Date.now()){e.preventDefault();forgetDownload();pending('链接已过期，请重新准备原图。');return;}
+  // A normal HTTPS link is the fallback for hosts without a bridge.
+  if(!host.canOpen()||e.currentTarget.dataset.useBrowser==='true')return;
+  e.preventDefault();
+  const link=download.url;
+  if(!await host.open(link)&&download?.url===link){
+    // On a second tap allow the normal browser navigation instead.
+    const linkEl=$('save');linkEl.dataset.useBrowser='true';
+    pending('客户端未打开链接，请再点一次「打开浏览器下载」。');
   }
-  if (msg.method === 'ui/notifications/tool-result') render(msg.params);
+},{capture:false});
+$('zoom').addEventListener('click',()=>{if(frame)setLarge(!large)});
+$('fit').addEventListener('click',()=>viewer.fit());
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&large)setLarge(false)});
+window.addEventListener('pagehide',teardown,{once:true});
+img.addEventListener('error',()=>{frame=null;img.hidden=true;$('placeholder').hidden=false;pending('截图未能加载，请刷新重试。');buttons();});
+function center([a,b]){return [(a.x+b.x)/2,(a.y+b.y)/2]}
+function distance([a,b]){return Math.hypot(a.x-b.x,a.y-b.y)}
+img.addEventListener('pointerdown',e=>{
+  if(e.button!==0||!frame)return;
+  if(!pointers.size)pinching=false;
+  pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,sx:e.clientX,sy:e.clientY,moved:false});
+  img.setPointerCapture(e.pointerId);
+  if(pointers.size>1){pinching=true;lastTap=0;if(!large)setLarge(true,{reset:false});}
 });
-
-async function callServerTool({ name, arguments: args }) {
-  if (window.openai?.callTool) return window.openai.callTool(name, args ?? {});
-  return send('tools/call', { name, arguments: args ?? {} });
-}
-
-function toolArgs(extra = {}) {
-  const root = $('desktop-viewer');
-  const args = { ...extra };
-  if (root.dataset.deviceId) args.device_id = root.dataset.deviceId;
-  if (root.dataset.frameId && !args.frame_id) args.frame_id = root.dataset.frameId;
-  return args;
-}
-
-async function refreshShot() {
-  const root = $('desktop-viewer');
-  const name = root.dataset.tool === 'preview_screenshot' ? 'preview_screenshot' : 'desktop_screenshot';
-  const args = {};
-  if (root.dataset.deviceId && name === 'desktop_screenshot') args.device_id = root.dataset.deviceId;
-  $('refresh').disabled = true;
-  $('status').textContent = '正在刷新…';
-  try {
-    render(await callServerTool({ name, arguments: args }));
-  } catch (e) {
-    render({ isError: true, structuredContent: { status: 'error', message: e.message || '刷新失败' } });
-  }
-}
-
-function stopLive() {
-  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
-  liveFrames = 0;
-  $('live').setAttribute('aria-pressed', 'false');
-  $('live').title = '低频自动刷新';
-}
-
-function startLive() {
-  stopLive();
-  $('live').setAttribute('aria-pressed', 'true');
-  $('live').title = '停止自动刷新';
-  liveTimer = setInterval(async () => {
-    if (document.hidden) return;
-    liveFrames += 1;
-    if (liveFrames > LIVE_MAX_FRAMES) { stopLive(); return; }
-    await refreshShot();
-  }, LIVE_MS);
-}
-
-$('refresh').addEventListener('click', () => refreshShot());
-$('live').addEventListener('click', () => (liveTimer ? stopLive() : startLive()));
-$('kbd-toggle').addEventListener('click', () => {
-  const form = $('kbd-form');
-  const open = form.hasAttribute('hidden');
-  form.toggleAttribute('hidden', !open);
-  $('kbd-toggle').setAttribute('aria-pressed', open ? 'true' : 'false');
-  if (open) $('kbd-input').focus();
+img.addEventListener('pointermove',e=>{
+  const p=pointers.get(e.pointerId);if(!p)return;
+  const prior=[...pointers.values()].map(a=>({...a}));
+  const dx=e.clientX-p.x,dy=e.clientY-p.y;p.x=e.clientX;p.y=e.clientY;
+  if(Math.hypot(p.x-p.sx,p.y-p.sy)>6)p.moved=true;
+  if(pointers.size===2){
+    const now=[...pointers.values()], a=center(prior), b=center(now);
+    if(distance(prior)>4)viewer.zoom(viewer.scale*distance(now)/distance(prior),...viewer.local(...a));
+    viewer.pan(b[0]-a[0],b[1]-a[1]);
+  }else if(large&&p.moved)viewer.pan(dx,dy);
 });
-$('fullscreen').addEventListener('click', async () => {
-  try {
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else await $('desktop-viewer').requestFullscreen();
-  } catch { /* host may block fullscreen */ }
+img.addEventListener('pointercancel',e=>{pointers.delete(e.pointerId);pinching=true;lastTap=0});
+img.addEventListener('pointerup',e=>{
+  const p=pointers.get(e.pointerId);pointers.delete(e.pointerId);
+  if(!p||p.moved||pinching)return;
+  const now=Date.now();
+  if(!large){setLarge(true);lastTap=now;return;}
+  if(now-lastTap<340){viewer.toggle(...viewer.local(e.clientX,e.clientY));lastTap=0;}
+  else lastTap=now;
 });
-
-$('screen').addEventListener('click', async (event) => {
-  const screen = $('screen');
-  if (!screen.classList.contains('clickable')) return;
-  const rect = screen.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
-  const x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-  const y = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
-  $('status').textContent = '正在点击…';
-  try {
-    const result = await callServerTool({ name: 'desktop_mouse_click', arguments: toolArgs({ x, y, button: 'left', click_count: 1 }) });
-    render(result);
-    if (!result?.isError) await refreshShot();
-  } catch (e) {
-    render({ isError: true, structuredContent: { status: 'error', message: e.message || '点击失败' } });
-  }
-});
-
-$('kbd-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const text = $('kbd-input').value;
-  if (!text) return;
-  $('kbd-send').disabled = true;
-  try {
-    const result = await callServerTool({ name: 'desktop_keyboard_type', arguments: toolArgs({ text }) });
-    $('kbd-input').value = '';
-    render(result);
-    if (!result?.isError) await refreshShot();
-  } catch (e) {
-    render({ isError: true, structuredContent: { status: 'error', message: e.message || '输入失败' } });
-  } finally {
-    $('kbd-send').disabled = false;
-  }
-});
-
-try {
-  await send('ui/initialize', {
-    appInfo: { name: 'Remote Desktop Viewer', version: '1.0.0' },
-    appCapabilities: {},
-    protocolVersion: '2026-01-26',
-  });
-  parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized' }, '*');
-} catch {
-  // Host may only speak window.openai; that's fine.
-}
-
-const initial = fromOpenAi();
-if (initial) render(initial);
-else {
-  const t0 = Date.now();
-  const timer = setInterval(() => {
-    const next = fromOpenAi();
-    if (next) { render(next); clearInterval(timer); }
-    else if (Date.now() - t0 > 4000) clearInterval(timer);
-  }, 100);
-}
+img.addEventListener('wheel',e=>{
+  if(!frame||!large&&!e.ctrlKey)return;
+  e.preventDefault();if(!large)setLarge(true,{reset:false});
+  viewer.zoom(viewer.scale*Math.exp(-e.deltaY/400),...viewer.local(e.clientX,e.clientY));
+},{passive:false});
+buttons();
