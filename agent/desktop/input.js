@@ -16,7 +16,11 @@ function fail(e) {
 }
 
 async function currentDisplay(adapter) {
-  if (adapter?.displayInfo) return adapter.displayInfo();
+  if (adapter?.displayInfo) {
+    const d = await adapter.displayInfo();
+    if (d.platform === 'linux-wayland' && (!d.width || !d.height || d.authorization !== 'active')) throw Object.assign(new Error(d.reason || 'Wayland authorization required'), {code:'AUTH_REQUIRED'});
+    return d;
+  }
   return liveDisplay();
 }
 
