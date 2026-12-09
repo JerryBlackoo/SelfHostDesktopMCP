@@ -73,15 +73,15 @@ async function renderDeviceDetail() {
   const rows = d.servers.map((sv) => {
     const eff = new Set(sv.enabled_tools || []);
     const toolsOpen = openTools.has(sv.name) && sv.tools.length;
-    const checks = toolsOpen && !sv.builtin ? sv.tools.map((t) => h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-tool': t.name, checked: eff.has(t.name) }), ' ', h('b', {}, t.name), h('span', { class: 'sub' }, ' ' + (t.description || '').split('\n')[0]))) : [];
+    const checks = toolsOpen && !sv.builtin && !sv.local ? sv.tools.map((t) => h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-tool': t.name, checked: eff.has(t.name) }), ' ', h('b', {}, t.name), h('span', { class: 'sub' }, ' ' + (t.description || '').split('\n')[0]))) : [];
     return h('div', { class: 'item col' },
       h('div', { class: 'row' },
-        h('div', { class: 'main' }, h('div', { class: 'name' }, sv.name, ' ', pillFor(sv.status), ' ', sv.builtin ? h('span', { class: 'pill' }, 'built-in') : null),
+        h('div', { class: 'main' }, h('div', { class: 'name' }, sv.name, ' ', pillFor(sv.status), ' ', sv.builtin ? h('span', { class: 'pill' }, 'built-in') : sv.local ? h('span', { class: 'pill' }, 'local authorization') : null),
           h('div', { class: 'sub' }, sv.error ? h('span', { class: 'warn' }, sv.error) : `${sv.tools.length} tools${sv.prefix ? ' · prefix ' + sv.prefix : ''}${sv.builtin ? '' : ' · ' + sv.template}`)),
         sv.tools.length ? h('button', { class: 'small ghost', onclick: () => { openTools.has(sv.name) ? openTools.delete(sv.name) : openTools.add(sv.name); render(); } }, toolsOpen ? 'Hide tools' : 'Tools') : null,
-        sv.builtin ? null : h('button', { class: 'small ghost', onclick: act(`/${encodeURIComponent(sv.name)}/update`, { enabled: !sv.enabled }) }, sv.enabled ? 'Disable' : 'Enable'),
-        sv.builtin ? null : h('button', { class: 'small danger', onclick: () => confirmDo(`Remove ${sv.name} from this device?`, act(`/${encodeURIComponent(sv.name)}/remove`, {}, 'Removed')) }, 'Remove')),
-      toolsOpen && !sv.builtin ? h('div', { class: 'tools' }, ...checks,
+        (sv.builtin || sv.local) ? null : h('button', { class: 'small ghost', onclick: act(`/${encodeURIComponent(sv.name)}/update`, { enabled: !sv.enabled }) }, sv.enabled ? 'Disable' : 'Enable'),
+        (sv.builtin || sv.local) ? null : h('button', { class: 'small danger', onclick: () => confirmDo(`Remove ${sv.name} from this device?`, act(`/${encodeURIComponent(sv.name)}/remove`, {}, 'Removed')) }, 'Remove')),
+      toolsOpen && !sv.builtin && !sv.local ? h('div', { class: 'tools' }, ...checks,
         h('div', { class: 'row' },
           h('button', { class: 'small', onclick: async (e) => { const names = [...e.target.closest('.tools').querySelectorAll('input[data-tool]')].filter((i) => i.checked).map((i) => i.dataset.tool); await act(`/${encodeURIComponent(sv.name)}/update`, { enabled_tools: names }, 'Tools saved')(); } }, 'Save'),
           h('button', { class: 'small ghost', onclick: act(`/${encodeURIComponent(sv.name)}/update`, { enabled_tools: null }, 'Reset to defaults') }, 'Reset to defaults'))) : null);

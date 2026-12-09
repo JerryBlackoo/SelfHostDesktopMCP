@@ -139,6 +139,7 @@ export function createWeb({ db, publicUrl, log, devices, listDevices, revokeDevi
         const st = new Map((live?.backends ?? []).map((b) => [b.name, b]));
         const shape = (name, extra) => { const b = st.get(name); return { name, status: live ? (b?.status ?? 'waiting for agent') : 'device offline', error: b?.error ?? null, prefix: b?.prefix ?? '', tools: b?.tools ?? [], enabled_tools: b?.enabled ?? [], ...extra }; };
         const servers = [shape('desktop-commander', { builtin: true, template: 'builtin', enabled: true, status: live ? (st.get('desktop-commander')?.status ?? 'running') : 'device offline' }),
+          ...[...st.values()].filter(b => b.local === true).map(b => shape(b.name, { builtin: false, local: true, template:'local', enabled:b.status==='running' })),
           ...rows.map((r) => shape(r.name, { builtin: false, template: r.template, params: JSON.parse(r.params), enabled: !!r.enabled, explicit_tools: r.enabled_tools ? JSON.parse(r.enabled_tools) : null }))];
         const catalog = Object.entries(CATALOG).map(([id, t]) => ({ id, title: t.title, description: t.description, params: t.params, default_disabled: t.default_disabled }));
         return sendJson(res, 200, { device: { device_id: did, name: dev.name, online: !!live, custom_backends: !!live?.custom }, catalog, servers }), true;

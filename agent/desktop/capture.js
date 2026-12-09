@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { detectSession, sessionEnvironment } from './session-detector.js';
+import { screenshot as waylandScreenshot } from './platforms/linux-wayland.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,10 +12,10 @@ const MAX_BYTES = 800 * 1024;
 const DEFAULT_MAX_WIDTH = 1280;
 
 export function desktopEnv() {
-  const env = { ...process.env };
+  const env = process.platform === 'linux' ? sessionEnvironment() : { ...process.env };
   const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
   const home = os.homedir();
-  if (!env.DISPLAY && !env.WAYLAND_DISPLAY) env.DISPLAY = ':0';
+  // No blind fallback to Xwayland or an unrelated user's display.
   if (!env.XAUTHORITY) {
     const cands = [
       `/run/user/${uid}/gdm/Xauthority`,
@@ -35,11 +37,11 @@ export function which(cmd, env) {
   return null;
 }
 
-export function run(cmd, args, { env, timeout = 20_000 } = {}) {
+export function run(cmd, args, { env, timeout = 20_000, operation = path.basename(cmd), failureCode = 'CAPTURE_FAILED' } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     const out = [], err = [];
-    const timer = setTimeout(() => { p.kill('SIGKILL'); reject(Object.assign(new Error('capture timed out'), { code: 'TIMEOUT' })); }, timeout);
+    const timer = setTimeout(() => { p.kill('SIGKILL'); reject(Object.assign(new Error(operation + ' timed out'), { code: 'TIMEOUT' })); }, timeout);
     p.stdout.on('data', (d) => out.push(d));
     p.stderr.on('data', (d) => err.push(d));
     p.on('error', (e) => { clearTimeout(timer); reject(e); });
@@ -47,7 +49,7 @@ export function run(cmd, args, { env, timeout = 20_000 } = {}) {
       clearTimeout(timer);
       const stdout = Buffer.concat(out);
       const stderr = Buffer.concat(err).toString('utf8');
-      if (code !== 0) reject(Object.assign(new Error((stderr || `${cmd} exited ${code}`).slice(0, 200)), { code: 'CAPTURE_FAILED' }));
+      if (code !== 0) reject(Object.assign(new Error((stderr || `${cmd} exited ${code}`).slice(0, 200)), { code: failureCode }));
       else resolve(stdout);
     });
   });
@@ -74,6 +76,21 @@ export async function captureScreenshot(args = {}) {
   const maxWidth = Number.isFinite(Number(args.max_width)) ? Math.max(32, Math.min(4096, Number(args.max_width))) : DEFAULT_MAX_WIDTH;
   const quality = Number.isFinite(Number(args.quality)) ? Math.max(1, Math.min(100, Number(args.quality))) : 70;
 
+  if (process.platform === 'linux' && detectSession().type === 'wayland') {
+    try {
+      const frame = await waylandScreenshot({ ...args, max_width: maxWidth, quality, format });
+      const image = Buffer.from(frame.image, 'base64');
+      if (image.length > MAX_BYTES) return screenshotResult({ status: 'too_large', source: 'device', tool: 'desktop_screenshot', isError: true });
+      logShot(frame.image_width, frame.image_height, format, image.length);
+      const result = screenshotResult({status:'ok', source:'device', tool:'desktop_screenshot', frame_id:frameId(), width:frame.image_width, height:frame.image_height, display_width:frame.width, display_height:frame.height, origin_x:0, origin_y:0, mime_type:frame.mime_type, image});
+      result.structuredContent.platform = 'linux-wayland';
+      result.structuredContent.monitors = frame.monitors;
+      result.structuredContent.monitor_id = frame.monitor_id;
+      return result;
+    } catch (e) {
+      return screenshotResult({status:'error', source:'device', tool:'desktop_screenshot', message:String(e.message).slice(0,200), isError:true});
+    }
+  }
   if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
     return screenshotResult({ status: 'no_display', source: 'device', tool: 'desktop_screenshot', isError: true });
   }

@@ -1,3 +1,4 @@
+import { detectSession } from './session-detector.js';
 import * as linuxX11 from './platforms/linux-x11.js';
 import * as linuxWayland from './platforms/linux-wayland.js';
 import * as windows from './platforms/windows.js';
@@ -9,7 +10,7 @@ import { actionResult, controlStatus, rememberFrame, startControl, stopControl }
 import { shanghaiNow } from '../../lib/desktop-result.js';
 
 function pickPlatform() {
-  if (process.env.WAYLAND_DISPLAY && !process.env.DISPLAY && process.platform === 'linux') return linuxWayland;
+  if (process.platform === 'linux' && detectSession().type === 'wayland') return linuxWayland;
   if (process.platform === 'win32') return windows;
   if (process.platform === 'darwin') return macos;
   return linuxX11;
@@ -34,7 +35,11 @@ export function mockAdapter() {
 }
 
 export function createAdapter({ mock = false } = {}) {
-  return mock ? mockAdapter() : pickPlatform();
+  // Resolve on each operation: the user's login may change after agent startup.
+  return mock ? mockAdapter() : new Proxy({}, { get: (_target, key) => {
+    if (typeof key !== 'string') return undefined;
+    return (...args) => pickPlatform()[key](...args);
+  } });
 }
 
 const TOOLS = [
@@ -53,9 +58,12 @@ const TOOLS = [
 ];
 
 async function withDisplayGeometry(shot, adapter) {
+  if (shot.isError) return shot;
   try {
-    const info = await adapter.displayInfo();
     const sc = shot.structuredContent ?? {};
+    const info = sc.platform === 'linux-wayland' && sc.display_width && sc.display_height
+      ? {platform:sc.platform,width:sc.display_width,height:sc.display_height,origin_x:sc.origin_x,origin_y:sc.origin_y,monitors:sc.monitors}
+      : await adapter.displayInfo();
     if (info.width && info.height) {
       sc.display_width = info.width;
       sc.display_height = info.height;
@@ -73,6 +81,7 @@ async function withDisplayGeometry(shot, adapter) {
           origin_x: info.origin_x ?? 0,
           origin_y: info.origin_y ?? 0,
           captured_at: Date.parse(sc.captured_at) || Date.now(),
+          monitor_id: sc.monitor_id ?? null,
         });
       }
     }
@@ -104,7 +113,7 @@ export function desktopConn({ mock = false } = {}) {
         case 'desktop_display_info': {
           try {
             const info = await adapter.displayInfo();
-            return actionResult({ status: 'ok', message: `${info.width}×${info.height} (${info.platform}) at ${shanghaiNow()}.`, tool: 'desktop_display_info', ...info });
+            return actionResult({ status: info.authorization === 'required' ? 'authorization_required' : info.authorization === 'locked' ? 'locked' : 'ok', message: info.width && info.height ? `${info.width}×${info.height} (${info.platform}) at ${shanghaiNow()}.` : `${info.platform}: ${info.reason || 'display unavailable'}`, tool: 'desktop_display_info', ...info });
           } catch (e) {
             return actionResult({ status: 'error', message: String(e.message || e).slice(0, 200), isError: true, error_code: e.code || 'INPUT_ERROR' });
           }

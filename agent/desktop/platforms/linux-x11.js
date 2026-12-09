@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { desktopEnv, which, run } from '../capture.js';
 
 function env() { return desktopEnv(); }
@@ -6,7 +7,7 @@ async function xd(args, timeout = 8_000) {
   const e = env();
   const bin = which('xdotool', e);
   if (!bin) throw Object.assign(new Error('未安装 xdotool，无法控制鼠标键盘。'), { code: 'NO_DISPLAY' });
-  const out = await run(bin, args, { env: e, timeout });
+  const out = await run(bin, args, { env: e, timeout, operation: 'X11 ' + args[0], failureCode: 'X11_COMMAND_FAILED' });
   return out.toString('utf8').trim();
 }
 
@@ -109,7 +110,34 @@ export async function listWindows() {
   return out;
 }
 
-export async function focusWindow(id) {
-  await xd(['windowactivate', '--sync', String(id)]);
-  await xd(['windowraise', String(id)]).catch(() => {});
+export function makeFocusWindow(xdotool, { wait = delay, attempts = 8 } = {}) {
+  return async function focusWindow(id) {
+    const text = String(id).trim();
+    const target = /^(?:[0-9]+|0x[0-9a-f]+)$/i.test(text) ? Number(text) : NaN;
+    const error = (code, message) => Object.assign(new Error(message), { code });
+    if (!Number.isSafeInteger(target) || target <= 0 || target > 0xffffffff)
+      throw error('INVALID_ARGUMENT', 'Invalid X11 window ID; refresh the window list.');
+    const active = async () => Number(await xdotool(['getactivewindow'], 300));
+    if (await active().catch(() => null) === target) return;
+    try { await xdotool(['getwindowgeometry', String(target)], 450); }
+    catch (e) {
+      if (e.code === 'TIMEOUT') throw error('WINDOW_FOCUS_TIMEOUT', 'X11 did not respond while checking the target window.');
+      if (e.code !== 'X11_COMMAND_FAILED') throw e;
+      if (/BadWindow|invalid window/i.test(e.message)) throw error('WINDOW_NOT_FOUND', 'X11 window is no longer available; refresh the window list.');
+      throw error('WINDOW_QUERY_FAILED', 'X11 could not query the target window.');
+    }
+    try { await xdotool(['windowactivate', String(target)], 850); }
+    catch(e) {
+      if (e.code === 'NO_DISPLAY') throw e;
+      if (e.code === 'TIMEOUT') throw error('WINDOW_FOCUS_TIMEOUT', 'The window activation request timed out.');
+      throw error('WINDOW_ACTIVATION_FAILED', 'X11 did not accept the window activation request.');
+    }
+    for (let i=0;i<attempts;i++) {
+      if (await active().catch(() => null) === target) return;
+      if (i+1<attempts) await wait(120);
+    }
+    throw error('WINDOW_FOCUS_NOT_CONFIRMED', 'The window manager did not confirm focus. Do not send input; refresh the window list.');
+  };
 }
+
+export const focusWindow = makeFocusWindow(xd);

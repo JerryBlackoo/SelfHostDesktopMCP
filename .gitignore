@@ -7,3 +7,6 @@ secrets/
 device.json
 policy.json
 .env
+
+__pycache__/
+*.pyc

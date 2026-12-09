@@ -11,11 +11,13 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { loadPolicy, check } from './policy.js';
 import { resolveBackend } from './backends.js';
 import { desktopConn } from './desktop/index.js';
+import { sessionEnvironment } from './desktop/session-detector.js';
+import { browserCommand, localGrant } from './browser/config.js';
 
 const PROTOCOL_VERSION = 1;
-const PING_MS = Number(process.env.RMCP_PING_MS) || 20_000;
+const PING_MS = Number(process.env.RMCP_PING_MS) || 10_000;            // app + protocol ping; short interval keeps phone-hotspot NATs alive
 const HANDSHAKE_MS = Number(process.env.RMCP_HANDSHAKE_MS) || 15_000;   // give up on a connection attempt that gets no answer
-const LIVENESS_MS = Number(process.env.RMCP_LIVENESS_MS) || 50_000;     // no message (pong) from the gateway for this long => the link is dead
+const LIVENESS_MS = Number(process.env.RMCP_LIVENESS_MS) || 45_000;     // no message (pong) from the gateway for this long => the link is dead
 const args = process.argv.slice(2);
 const cmd = args[0] && !args[0].startsWith('--') ? args[0] : 'run';
 const flag = (n, d) => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i + 1] : d; };
@@ -97,7 +99,10 @@ const EXTRA_BIN = ['.npm-global/bin', '.local/bin', '.bun/bin', '.cargo/bin', '.
 const childPath = () => [...new Set([...(process.env.PATH || '').split(path.delimiter).filter(Boolean), ...EXTRA_BIN.filter((d) => fs.existsSync(d))])].join(path.delimiter);
 // the MCP SDK passes only a few variables by default; desktop-automation servers need the session ones
 const PASS_ENV = ['DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'LANG', 'LC_ALL'];
-const childEnv = () => ({ PATH: childPath(), ...Object.fromEntries(PASS_ENV.filter((k) => process.env[k]).map((k) => [k, process.env[k]])) });
+const childEnv = () => {
+  const env = process.platform === 'linux' ? sessionEnvironment() : process.env;
+  return { PATH: childPath(), ...Object.fromEntries(PASS_ENV.filter(k => env[k]).map(k => [k, env[k]])) };
+};
 
 async function connectStdio(command, onExit) {
   const [cmd, ...cmdArgs] = command;
@@ -148,7 +153,7 @@ function rebuild() {
 }
 const exposedTools = () => [...routes.values()].map((r) => r.tool);
 const statusList = () => [...slots.values()].map((s) => ({
-  name: s.name, builtin: !!s.builtin, template: s.template, status: s.status, error: s.error ?? null, prefix: s.prefix,
+  name: s.name, builtin: !!s.builtin, local: !!s.local, template: s.template, status: s.status, error: s.error ?? null, prefix: s.prefix,
   tools: s.tools.map((t) => ({ name: t.name, description: String(t.description || '').slice(0, 160) })), enabled: enabledNames(s),
 }));
 const tx = (obj) => sock && sock.readyState === 1 && sock.send(JSON.stringify(obj));
@@ -158,13 +163,13 @@ async function stopSlot(slot) { slot.stopped = true; const c = slot.conn; slot.c
 
 async function reconcile(desired) {
   const want = new Set(desired.map((d) => d.name));
-  for (const [name, slot] of [...slots]) if (!slot.builtin && !want.has(name)) { await stopSlot(slot); slots.delete(name); }
+  for (const [name, slot] of [...slots]) if (!slot.builtin && !slot.local && !want.has(name)) { await stopSlot(slot); slots.delete(name); }
   const starts = [];
   for (const d of desired) {
     const existing = slots.get(d.name);
     const sig = JSON.stringify([d.template, d.params ?? {}]);
     const base = { name: d.name, template: d.template, sig, tools: [], error: null, prefix: '', defaultDisabled: [], enabledPref: d.enabled_tools ?? null };
-    if (d.name === 'desktop-commander') continue; // built in, not managed remotely
+    if (d.name === 'desktop-commander' || d.name === 'browser-runtime') continue; // built in, not managed remotely
     if (d.enabled === false) {
       if (existing?.status !== 'disabled') { if (existing) await stopSlot(existing); slots.set(d.name, { ...base, status: 'disabled' }); }
       continue;
@@ -188,6 +193,20 @@ async function reconcile(desired) {
   announce();
 }
 
+async function startLocalBrowser() {
+  if (has('mock')) return;
+  const command = browserCommand(localGrant());
+  const slot = {name:'browser-runtime', local:true, builtin:false, template:'local', prefix:'rm_browser_', status:command?'starting':'authorization_required', tools:[], defaultDisabled:[], enabledPref:null, conn:null};
+  slots.set(slot.name,slot);
+  if (!command) { slot.error='Enroll locally with scripts/runtime-v2.sh browser-extension or browser-profile'; return; }
+  try {
+    const c = await connectStdio(command,()=>{
+      slot.status='error';slot.error='Browser runtime exited; local authorization or restart required';slot.tools=[];slot.conn=null;announce();
+    });
+    slot.conn=c;slot.tools=await c.listTools();slot.status='running';
+  }catch(e){slot.status='error';slot.error=String(e.message).slice(0,200);}
+}
+
 async function startBuiltin() {
   let conn;
   if (has('mock')) conn = mockConn();
@@ -198,6 +217,7 @@ async function startBuiltin() {
   slots.set('desktop-commander', { name: 'desktop-commander', builtin: true, template: 'builtin', prefix: '', status: 'running', tools: await conn.listTools(), defaultDisabled: [], enabledPref: null, conn });
   const desk = desktopConn({ mock: has('mock') });
   slots.set('desktop', { name: 'desktop', builtin: true, template: 'builtin', prefix: '', status: 'running', tools: await desk.listTools(), defaultDisabled: [], enabledPref: null, conn: desk });
+  await startLocalBrowser();
   rebuild();
 }
 
@@ -215,7 +235,12 @@ async function connect() {
       tools: exposedTools(), builtin_tools: [...routes.values()].filter((r) => r.slot.builtin).map((r) => r.tool), custom_backends: policy.allow_custom_backends,
     }));
     tx({ type: 'backends_status', backends: statusList() });
-    pingTimer = setInterval(() => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'ping' })), PING_MS);
+    pingTimer = setInterval(() => {
+      if (ws.readyState !== 1) return;
+      try { ws.ping(); } catch {}                                 // RFC6455 ping keeps intermediaries/NAT mappings warm
+      ws.send(JSON.stringify({ type: 'ping' }));                  // app ping; gateway answers with pong and refreshes lastSeen
+    }, PING_MS);
+    // RFC6455 Pong keeps the transport alive but does not prove the Gateway application is responsive.
     // A sleeping laptop or a dropped NAT mapping leaves a socket that looks open but is dead, and TCP can take many minutes to
     // notice. The gateway answers every ping, so silence means dead; a long gap between timer ticks means the machine was asleep.
     watchdog = setInterval(() => {
@@ -225,8 +250,9 @@ async function connect() {
   });
 
   ws.on('message', async (raw) => {
-    lastRx = Date.now();
     let m; try { m = JSON.parse(raw.toString()); } catch { return; }
+    if (!m || typeof m !== 'object') return;
+    lastRx = Date.now();
     if (m.type === 'hello_ack') { backoff = 1000; return log('INFO', `connected to gateway (session ${m.session_id})`); } // only a completed handshake resets the backoff
     if (m.type === 'config') { queue = queue.then(() => reconcile(Array.isArray(m.backends) ? m.backends : [])).catch((e) => log('ERROR', `reconcile: ${e.message}`)); return; }
     if (m.type !== 'request') return;

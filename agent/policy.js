@@ -49,7 +49,7 @@ export function loadPolicy(file) {
     allow_custom_backends: user.allow_custom_backends === true,
     allow_desktop_input: user.allow_desktop_input !== false,
     patterns: p.blocked_patterns.map((x) => new RegExp(x, 'i')),
-    cmdRe: new RegExp(`(^|[^\\w.-])(${p.blocked_commands.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![\\w-])`, 'i'),
+    cmdRe: p.blocked_commands.length ? new RegExp(`(^|[^\\w.-])(${p.blocked_commands.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![\\w-])`, 'i') : null,
   };
 }
 
@@ -80,7 +80,7 @@ export function check(policy, tool, args = {}) {
 
   const cmd = tool === 'start_process' ? args.command : tool === 'interact_with_process' ? args.input : null;
   if (typeof cmd === 'string') {
-    const m = policy.cmdRe.exec(cmd); if (m) return `command contains blocked program "${m[2]}"`;
+    const m = policy.cmdRe && policy.cmdRe.exec(cmd); if (m) return `command contains blocked program "${m[2]}"`;
     const pat = policy.patterns.find((re) => re.test(cmd)); if (pat) return 'command matches a blocked pattern';
     // blocked locations mentioned textually (also $HOME / ~ forms)
     const text = cmd.replace(/\$\{?HOME\}?/g, home).replace(/(^|[\s'"=:])~(?=\/|\s|$|'|")/g, `$1${home}`);
