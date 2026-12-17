@@ -1,6 +1,12 @@
 # In the existing TLS server. Keep the catch-all location for OAuth, UI, pairing and API.
 location = /mcp {
     access_log /var/log/nginx/mcp-perf.log rmcp_timing;
+    gzip on;
+    gzip_proxied any;
+    gzip_vary on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types application/json;
     proxy_pass http://rmcp_backend;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
