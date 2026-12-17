@@ -144,3 +144,42 @@ test('stateless authenticated POST avoids 400 handshake cascade while preserving
   assert.equal(notif.headers.get('content-length'), '0');
   assert.equal(db.prepare('select count(*) as n from sessions').get().n, sessionsBefore);
 });
+test('tool_call unwraps gateway_ping, attaches trace_id to tool errors, and traces unknown RPC methods safely', async t => {
+  const e = await lab();
+  t.after(e.close);
+  const { rpc, call, db, traces } = e;
+
+  // tool_call -> gateway_ping succeeds (helps clients with cached tools/list) and audits as gateway_ping
+  const via = await call('tool_call', { name: 'gateway_ping' });
+  const payload = JSON.parse(via.body.result.content[0].text);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.trace_id, via.trace);
+  await until(() => traces.has(via.trace));
+  assert.equal(traces.get(via.trace).kind, 'gateway_ping');
+  assert.equal(db.prepare("select count(*) as n from audit_logs where tool='tool_call' and status='success'").get().n, 0);
+
+  // Other meta tools remain blocked via tool_call, and tool errors carry trace_id
+  const blocked = await rpc('tools/call', { name: 'tool_call', arguments: { name: 'devices_list' } });
+  assert.equal(blocked.body.result.structuredContent.error.code, 'INVALID_ARGUMENT');
+  assert.equal(blocked.body.result.structuredContent.error.trace_id, blocked.trace);
+
+  // Standard MCP methods beyond the core 6 are recorded in trace.rpc
+  const resList = await rpc('resources/list');
+  await until(() => traces.has(resList.trace));
+  assert.equal(traces.get(resList.trace).rpc, 'resources/list');
+  assert.equal(traces.get(resList.trace).rpc_method, undefined);
+
+  // Safe non-standard RPC methods are captured in trace.rpc_method alongside rpc_error
+  const probe = await rpc('openai/probe');
+  await until(() => traces.has(probe.trace));
+  assert.equal(traces.get(probe.trace).rpc, 'other');
+  assert.equal(traces.get(probe.trace).rpc_method, 'openai/probe');
+  assert.equal(traces.get(probe.trace).rpc_error, -32601);
+
+  // Unsafe/arbitrary method names are never leaked into perf logs
+  const secret = 'secret token with spaces';
+  const bad = await rpc(secret);
+  await until(() => traces.has(bad.trace));
+  assert.equal(traces.get(bad.trace).rpc_method, undefined);
+  assert.ok(!JSON.stringify(traces.get(bad.trace)).includes(secret));
+});

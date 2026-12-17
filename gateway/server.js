@@ -132,10 +132,10 @@ const builtinSnapshot = () => { try { return JSON.parse(getSetting('builtin_tool
 const clientMode = (clientId, override) => (['stable', 'all'].includes(override) ? override : statement('SELECT tool_mode FROM client_settings WHERE client_id=?').get(clientId)?.tool_mode ?? 'stable');
 
 
-const toolErr = (code, message) => ({
+const toolErr = (code, message, traceId) => ({
   isError: true,
   content: [{ type: 'text', text: `${code}: ${message}` }],
-  structuredContent: { error: { code, message } },
+  structuredContent: { error: { code, message, ...(traceId ? { trace_id: traceId } : {}) } },
 });
 
 function listDevices() {
@@ -212,7 +212,7 @@ async function callTool(ctx, params) {
   try {
     if (tool === 'tool_call') { // unwrap: from here on this is an ordinary call of the inner tool (and is audited as such)
       const inner = typeof args.name === 'string' ? args.name : '';
-      if (!inner || META.has(inner)) throw new RelayError('INVALID_ARGUMENT', 'tool_call needs the name of a device tool (see tools_list)');
+      if (!inner || (META.has(inner) && inner !== 'gateway_ping')) throw new RelayError('INVALID_ARGUMENT', 'tool_call needs the name of a device tool (see tools_list)');
       const innerArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
       tool = inner; args = { ...innerArgs, ...(args.device_id ? { device_id: args.device_id } : {}) };
     }
@@ -290,7 +290,7 @@ async function callTool(ctx, params) {
     if (!(e instanceof RelayError) && !e.code) { status = 'error'; errCode = 'INTERNAL'; throw e; }
     status = 'error'; errCode = e.code; request_id = e.request_id ?? null;
     if (e.code === 'POLICY_DENIED') detail = String(e.message).replace(/^POLICY_DENIED: /, '').replace(/^Blocked by device policy: /, '').slice(0, 200);
-    return toolErr(e.code, e.message);
+    return toolErr(e.code, e.message, trace.trace_id);
   } finally {
     trace.outcome = status;
     trace.kind = ['agent_ping','gateway_ping','devices_list','read_file','start_process','read_files_batch',
@@ -309,6 +309,14 @@ async function readBody(req) {
   for await (const c of req) { size += c.length; if (size > MAX_BODY) throw new Error('body too large'); chunks.push(c); }
   return Buffer.concat(chunks).toString('utf8');
 }
+
+const KNOWN_RPC = new Set([
+  'initialize', 'tools/call', 'tools/list', 'ping',
+  'notifications/initialized', 'notifications/cancelled',
+  'resources/list', 'resources/read', 'resources/templates/list',
+  'prompts/list', 'prompts/get', 'roots/list', 'logging/setLevel', 'completion/complete',
+]);
+const SAFE_RPC = /^[a-z][a-zA-Z0-9_./-]{0,47}$/;
 
 async function handleMcp(req, res, trace) {
   const authStart = performance.now();
@@ -330,8 +338,10 @@ async function handleMcp(req, res, trace) {
     return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batching not supported' } });
 
   trace.body_ms = elapsed(bodyStart);
-  if (['initialize', 'tools/call', 'tools/list', 'ping', 'notifications/initialized', 'notifications/cancelled'].includes(msg.method))
-    trace.rpc = msg.method;
+  if (typeof msg.method === 'string') {
+    if (KNOWN_RPC.has(msg.method)) trace.rpc = msg.method;
+    else if (SAFE_RPC.test(msg.method)) trace.rpc_method = msg.method;
+  }
   const sessionStart = performance.now();
   // initialize: create session
   if (msg.method === 'initialize') {
@@ -391,6 +401,7 @@ async function handleMcp(req, res, trace) {
     const result = await handleRpc({ client, session, mode, trace, signal: controller.signal, headerDevice: req.headers['x-remote-device'] }, msg);
     json(res, 200, { jsonrpc: '2.0', id: msg.id, result });
   } catch (e) {
+    if (e.rpc) trace.rpc_error = e.rpc.code;
     json(res, 200, { jsonrpc: '2.0', id: msg.id, error: e.rpc ?? { code: -32603, message: 'Internal error' } });
     if (!e.rpc) log('ERROR', e.stack);
   } finally {
