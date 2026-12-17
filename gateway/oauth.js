@@ -169,14 +169,22 @@ export function createOAuth({ db, publicUrl, log }) {
     oerr(res, 400, 'unsupported_grant_type', 'authorization_code or refresh_token');
   }
 
+  const verifyAccessStmt = db.prepare(
+    "SELECT t.*, c.client_name FROM oauth_tokens t JOIN oauth_clients c USING(client_id) WHERE t.token_hash=? AND t.kind='access'",
+  );
+  function verifyAccessHash(h) {
+    const row = verifyAccessStmt.get(h);
+    if (!row || row.revoked_at || row.expires_at < Date.now()) return null;
+    return { client_id: `oauth:${row.client_name}:${row.client_id.slice(2, 8)}`, is_admin: 0 };
+  }
+
   return {
     wwwAuthenticate: `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
     /** Returns a client-like principal for a valid OAuth access token, else null. */
     verifyAccess(tok) {
-      const row = db.prepare("SELECT t.*, c.client_name FROM oauth_tokens t JOIN oauth_clients c USING(client_id) WHERE t.token_hash=? AND t.kind='access'").get(sha256(tok));
-      if (!row || row.revoked_at || row.expires_at < Date.now()) return null;
-      return { client_id: `oauth:${row.client_name}:${row.client_id.slice(2, 8)}`, is_admin: 0 };
+      return verifyAccessHash(sha256(tok));
     },
+    verifyAccessHash,
     /** Handle OAuth routes; resolves true if the request was consumed. */
     async handle(req, res, url) {
       const path = url.pathname;

@@ -10,6 +10,8 @@ export function openDb(path) {
   const db = new DatabaseSync(path);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS devices (
       device_id    TEXT PRIMARY KEY,
       name         TEXT,
@@ -109,6 +111,8 @@ export function openDb(path) {
       status      TEXT,
       error_code  TEXT
     );
+    CREATE INDEX IF NOT EXISTS idx_client_tokens_hash ON client_tokens(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_client_ts ON audit_logs(client_id, timestamp);
   `);
   // migrations for databases created by older versions
   if (!db.prepare('PRAGMA table_info(audit_logs)').all().some((c) => c.name === 'error_detail')) db.exec('ALTER TABLE audit_logs ADD COLUMN error_detail TEXT');

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import http from 'node:http';
+import { traceHttp, elapsed } from './performance.js';
+import { relayTo, RelayError } from './relay.js';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { openDb, sha256, now } from './db.js';
@@ -31,14 +33,23 @@ const cfg = {
 };
 cfg.publicUrl ??= `http://${cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host}:${cfg.port}`;
 const db = openDb(cfg.db);
+// Only constant SQL strings use this cache. Re-read rows on every request so
+// revocations and session deletions are immediately visible across connections.
+const statements = new Map();
+function statement(sql) {
+  if (!statements.has(sql)) statements.set(sql, db.prepare(sql));
+  return statements.get(sql);
+}
+const TOUCH_MS = 30_000;
 
 const log = (lvl, msg) => console.log(`[${lvl}] ${msg}`);
 const oauth = createOAuth({ db, publicUrl: cfg.publicUrl, log });
 const pairing = createPairing({ db, log });
 const screenshotDownloads = createScreenshotDownloads(cfg.publicUrl);
 const json = (res, code, body, headers = {}) => {
-  res.writeHead(code, { 'content-type': 'application/json', ...headers });
-  res.end(JSON.stringify(body));
+  const payload = Buffer.from(JSON.stringify(body));
+  res.writeHead(code, { 'content-type': 'application/json', 'content-length': payload.length, ...headers });
+  res.end(payload);
 };
 
 // ---- auth -----------------------------------------------------------------
@@ -49,43 +60,34 @@ function authClient(req) {
   const tok = bearer(req);
   if (!tok) return null;
   const h = sha256(tok);
-  const row = db.prepare('SELECT * FROM client_tokens WHERE token_hash=? AND revoked_at IS NULL').get(h);
+  const row = statement('SELECT * FROM client_tokens WHERE token_hash=? AND revoked_at IS NULL').get(h);
   if (row && safeEq(row.token_hash, h)) return row;
-  return oauth.verifyAccess(tok);
+  return oauth.verifyAccessHash(h);
 }
 
 // ---- device registry (live connections) ------------------------------------
 /** device_id -> { ws, sessionId, lastSeen, tools, pending:Map } */
 const devices = new Map();
 
-function relay(deviceId, method, params, timeoutMs = cfg.callTimeoutMs) {
-  return new Promise((resolve, reject) => {
-    const dev = devices.get(deviceId);
-    if (!dev) return reject(new RelayError('DEVICE_OFFLINE', `Device ${deviceId} is offline`));
-    const request_id = 'req_' + crypto.randomBytes(8).toString('hex');
-    const timer = setTimeout(() => {
-      dev.pending.delete(request_id);
-      reject(new RelayError('TIMEOUT', `Device ${deviceId} did not respond within ${timeoutMs / 1000}s`, request_id));
-    }, timeoutMs);
-    dev.pending.set(request_id, { resolve, reject, timer, request_id });
-    dev.ws.send(JSON.stringify({ type: 'request', request_id, method, params }));
-  });
-}
-class RelayError extends Error {
-  constructor(code, message, request_id) { super(message); this.code = code; this.request_id = request_id; }
-}
+const inFlight = new Map();
+const callKey = (sessionId, id) => JSON.stringify([sessionId, id]);
 
 // ---- audit ----------------------------------------------------------------
 function audit(e) {
   // Deliberately metadata only: never arguments, file contents or stdout.
   // error_detail is kept only for policy denials: the reason (a path or program name), never arguments or output.
-  db.prepare(`INSERT INTO audit_logs (timestamp,client_id,device_id,tool,request_id,duration_ms,status,error_code,error_detail)
+  statement(`INSERT INTO audit_logs (timestamp,client_id,device_id,tool,request_id,duration_ms,status,error_code,error_detail)
               VALUES (?,?,?,?,?,?,?,?,?)`).run(now(), e.client_id, e.device_id ?? null, e.tool, e.request_id ?? null,
     e.duration_ms, e.status, e.error_code ?? null, e.error_detail ?? null);
 }
 
 // ---- MCP (Streamable HTTP, JSON responses) ---------------------------------
 const GATEWAY_TOOLS = [
+  {
+    name: 'gateway_ping', description: 'Measure the authenticated gateway without contacting a device.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
   {
     name: 'devices_list',
     description: 'List registered remote devices and whether they are online.',
@@ -124,10 +126,10 @@ const META = new Set(GATEWAY_TOOLS.map((t) => t.name));
 // The list a client sees must not depend on runtime state (which device is online/selected, which servers are running),
 // because some clients read tools/list once and never refresh. Built-in tools come from a stored snapshot; everything
 // else is reached through tools_list + tool_call.
-const getSetting = (k) => db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value ?? null;
-const setSetting = (k, v) => db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v);
+const getSetting = (k) => statement('SELECT value FROM settings WHERE key=?').get(k)?.value ?? null;
+const setSetting = (k, v) => statement('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v);
 const builtinSnapshot = () => { try { return JSON.parse(getSetting('builtin_tools') ?? '[]'); } catch { return []; } };
-const clientMode = (clientId, override) => (['stable', 'all'].includes(override) ? override : db.prepare('SELECT tool_mode FROM client_settings WHERE client_id=?').get(clientId)?.tool_mode ?? 'stable');
+const clientMode = (clientId, override) => (['stable', 'all'].includes(override) ? override : statement('SELECT tool_mode FROM client_settings WHERE client_id=?').get(clientId)?.tool_mode ?? 'stable');
 
 
 const toolErr = (code, message) => ({
@@ -137,11 +139,11 @@ const toolErr = (code, message) => ({
 });
 
 function listDevices() {
-  return db.prepare('SELECT device_id,name,platform,hostname,last_seen,revoked_at FROM devices').all()
+  return statement('SELECT device_id,name,platform,hostname,last_seen,revoked_at FROM devices').all()
     .filter((d) => !d.revoked_at)
     .map((d) => ({
       device_id: d.device_id, name: d.name, platform: d.platform, hostname: d.hostname,
-      status: devices.has(d.device_id) ? 'online' : 'offline', last_seen: d.last_seen,
+      status: devices.has(d.device_id) ? 'online' : 'offline', last_seen: devices.has(d.device_id) ? new Date(devices.get(d.device_id).lastSeen).toISOString() : d.last_seen,
     }));
 }
 
@@ -150,7 +152,7 @@ function resolveDevice(ctx, args) {
   const explicit = args?.device_id ?? ctx.headerDevice;
   if (explicit) return String(explicit);
   if (ctx.session.device_id) return ctx.session.device_id;
-  const def = db.prepare('SELECT device_id FROM client_defaults WHERE client_id=?').get(ctx.client.client_id);
+  const def = statement('SELECT device_id FROM client_defaults WHERE client_id=?').get(ctx.client.client_id);
   if (def) return def.device_id;
   const online = [...devices.keys()];
   return online.length === 1 ? online[0] : null;
@@ -164,8 +166,7 @@ const withDeviceId = (t) => ({
 });
 
 async function handleRpc(ctx, msg) {
-  const { client, session } = ctx;
-  const { method, params = {}, id } = msg;
+  const { method, params = {} } = msg;
   switch (method) {
     case 'ping': return {};
     case 'tools/list': {
@@ -174,7 +175,7 @@ async function handleRpc(ctx, msg) {
       const dev = devices.get(resolveDevice(ctx)) ?? [...devices.values()][0]; // 'all': whatever the selected device exposes right now
       return { tools: [...GATEWAY_TOOLS, ...extra(dev?.tools)] };
     }
-    case 'tools/call': return callTool(ctx, params, id);
+    case 'tools/call': return callTool(ctx, params);
     case 'resources/list': return { resources: listAppResources() };
     case 'resources/read': {
       const body = readAppResource(params.uri, cfg.publicUrl);
@@ -189,12 +190,19 @@ async function handleRpc(ctx, msg) {
 }
 const rpcError = (code, message) => Object.assign(new Error(message), { rpc: { code, message } });
 
-async function callTool(ctx, params, rpcId) {
+async function callTool(ctx, params) {
   const { client, session } = ctx;
-  const t0 = Date.now();
+  const t0 = performance.now();
+  const { trace, signal } = ctx;
+  const relay = (id, method, params, timeout = cfg.callTimeoutMs) =>
+    relayTo(devices.get(id), method, params, timeout, trace, signal);
   let tool = params.name, args = params.arguments ?? {};
   let deviceId = null, status = 'success', errCode = null, request_id = null, detail = null;
   const track = (result) => {
+    if (['read_project_context','read_only_batch','read_files_batch'].includes(tool) && result?._meta?.batch?.failed > 0) {
+      status = 'error';
+      errCode = result._meta.batch.denied > 0 ? 'POLICY_DENIED' : 'BATCH_PARTIAL';
+    }
     if (result?.isError) {
       status = 'error';
       errCode = result.structuredContent?.error_code ?? result.structuredContent?.error?.code ?? 'TOOL_ERROR';
@@ -207,6 +215,9 @@ async function callTool(ctx, params, rpcId) {
       if (!inner || META.has(inner)) throw new RelayError('INVALID_ARGUMENT', 'tool_call needs the name of a device tool (see tools_list)');
       const innerArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? args.arguments : {};
       tool = inner; args = { ...innerArgs, ...(args.device_id ? { device_id: args.device_id } : {}) };
+    }
+    if (tool === 'gateway_ping') {
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, trace_id: trace.trace_id, received_ms: trace.received_ms }) }] };
     }
     if (tool === 'preview_screenshot') return handlePreviewScreenshot();
     if (tool === SHOW_DESKTOP_SCREENSHOT_TOOL.name && args.test_image === true) return handlePreviewScreenshot('ui');
@@ -235,10 +246,10 @@ async function callTool(ctx, params, rpcId) {
     }
     if (tool === 'device_select') {
       const id = args.device_id;
-      const row = db.prepare('SELECT device_id FROM devices WHERE device_id=? AND revoked_at IS NULL').get(id);
+      const row = statement('SELECT device_id FROM devices WHERE device_id=? AND revoked_at IS NULL').get(id);
       if (!row) throw new RelayError('UNKNOWN_DEVICE', `Unknown device ${id}`);
-      db.prepare('UPDATE sessions SET device_id=? WHERE session_id=?').run(id, session.session_id);
-      db.prepare('INSERT INTO client_defaults VALUES (?,?,?) ON CONFLICT(client_id) DO UPDATE SET device_id=excluded.device_id, updated_at=excluded.updated_at')
+      if (session.session_id) statement('UPDATE sessions SET device_id=? WHERE session_id=?').run(id, session.session_id);
+      statement('INSERT INTO client_defaults VALUES (?,?,?) ON CONFLICT(client_id) DO UPDATE SET device_id=excluded.device_id, updated_at=excluded.updated_at')
         .run(client.client_id, id, now());
       deviceId = id;
       return { content: [{ type: 'text', text: `Selected device ${id} (${devices.has(id) ? 'online' : 'offline'})` }] };
@@ -271,18 +282,25 @@ async function callTool(ctx, params, rpcId) {
     if (!devices.has(deviceId)) throw new RelayError('DEVICE_OFFLINE', `Device ${deviceId} is offline`);
     // long-running tools may declare their own timeout (ms); give them headroom, capped at 5 min
     const wanted = Number(args.timeout_ms);
-    const timeout = Number.isFinite(wanted) ? Math.min(Math.max(cfg.callTimeoutMs, wanted + 5000), 300000) : cfg.callTimeoutMs;
-    const promise = relay(deviceId, 'tools/call', { name: tool, arguments: forwardArgs }, timeout);
-    const result = await promise;
+    const timeout = tool === 'agent_ping' ? Math.min(5000, cfg.callTimeoutMs)
+      : Number.isFinite(wanted) ? Math.min(Math.max(cfg.callTimeoutMs, wanted + 5000), 300000) : cfg.callTimeoutMs;
+    const result = await relay(deviceId, 'tools/call', { name: tool, arguments: forwardArgs }, timeout);
     return track(stripForwardedPresentation(result));
   } catch (e) {
-    if (!(e instanceof RelayError) && !e.code) throw e;
+    if (!(e instanceof RelayError) && !e.code) { status = 'error'; errCode = 'INTERNAL'; throw e; }
     status = 'error'; errCode = e.code; request_id = e.request_id ?? null;
     if (e.code === 'POLICY_DENIED') detail = String(e.message).replace(/^POLICY_DENIED: /, '').replace(/^Blocked by device policy: /, '').slice(0, 200);
     return toolErr(e.code, e.message);
   } finally {
-    audit({ client_id: client.client_id, device_id: deviceId, tool, request_id, duration_ms: Date.now() - t0, status, error_code: errCode, error_detail: detail });
-    log('INFO', `tools/call ${tool} → ${deviceId ?? '-'} ${status} ${Date.now() - t0} ms`);
+    trace.outcome = status;
+    trace.kind = ['agent_ping','gateway_ping','devices_list','read_file','start_process','read_files_batch',
+      'read_only_batch','read_project_context','desktop_screenshot'].includes(tool) ? tool : 'other';
+    trace.tool_ms = elapsed(t0);
+    const auditStart = performance.now();
+    audit({ client_id: client.client_id, device_id: deviceId, tool, request_id: request_id ?? trace.request_id ?? trace.trace_id,
+      duration_ms: Math.round(trace.tool_ms), status, error_code: errCode, error_detail: detail });
+    trace.audit_ms = elapsed(auditStart);
+    log('INFO', `tools/call ${tool} → ${deviceId ?? '-'} ${status} ${elapsed(t0)} ms`);
   }
 }
 
@@ -292,26 +310,34 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function handleMcp(req, res) {
+async function handleMcp(req, res, trace) {
+  const authStart = performance.now();
   const client = authClient(req);
+  trace.auth_ms = elapsed(authStart);
   if (!client) return json(res, 401, { error: 'unauthorized' }, { 'www-authenticate': oauth.wwwAuthenticate, 'access-control-allow-origin': '*' });
 
   const sid = req.headers['mcp-session-id'];
   if (req.method === 'DELETE') {
-    if (sid) db.prepare('DELETE FROM sessions WHERE session_id=? AND client_id=?').run(sid, client.client_id);
-    res.writeHead(204); return res.end();
+    if (sid) statement('DELETE FROM sessions WHERE session_id=? AND client_id=?').run(sid, client.client_id);
+    res.writeHead(204, { 'content-length': 0 }); return res.end();
   }
   if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' }, { allow: 'POST, DELETE' });
 
+  const bodyStart = performance.now();
   let msg;
   try { msg = JSON.parse(await readBody(req)); } catch { return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
   if (Array.isArray(msg) || typeof msg !== 'object' || msg === null)
     return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batching not supported' } });
 
+  trace.body_ms = elapsed(bodyStart);
+  if (['initialize', 'tools/call', 'tools/list', 'ping', 'notifications/initialized', 'notifications/cancelled'].includes(msg.method))
+    trace.rpc = msg.method;
+  const sessionStart = performance.now();
   // initialize: create session
   if (msg.method === 'initialize') {
     const session_id = crypto.randomUUID();
-    db.prepare('INSERT INTO sessions (session_id,client_id,created_at,last_seen) VALUES (?,?,?,?)').run(session_id, client.client_id, now(), now());
+    statement('INSERT INTO sessions (session_id,client_id,created_at,last_seen) VALUES (?,?,?,?)').run(session_id, client.client_id, now(), now());
+    trace.session_ms = elapsed(sessionStart);
     const asked = msg.params?.protocolVersion;
     log('INFO', `client ${client.client_id} connected`);
     return json(res, 200, {
@@ -328,32 +354,62 @@ async function handleMcp(req, res) {
     }, { 'mcp-session-id': session_id });
   }
 
-  const session = sid && db.prepare('SELECT * FROM sessions WHERE session_id=? AND client_id=?').get(sid, client.client_id);
-  if (!session) return json(res, sid ? 404 : 400, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32000, message: sid ? 'Unknown session' : 'Missing Mcp-Session-Id' } });
-  db.prepare('UPDATE sessions SET last_seen=? WHERE session_id=?').run(now(), sid);
+  let session;
+  if (sid) {
+    session = statement('SELECT * FROM sessions WHERE session_id=? AND client_id=?').get(sid, client.client_id);
+    if (!session) return json(res, 404, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32000, message: 'Unknown session' } });
+    const age = Date.now() - Date.parse(session.last_seen);
+    trace.session_touch = !Number.isFinite(age) || age < 0 || age >= TOUCH_MS;
+    if (trace.session_touch) statement('UPDATE sessions SET last_seen=? WHERE session_id=?').run(now(), sid);
+  } else {
+    // Allow stateless Streamable HTTP calls for already-authenticated clients (e.g. OpenAI MCP workers)
+    // instead of rejecting with 400 and forcing a 4-RTT initialize/initialized/GET/call cascade per call.
+    session = { session_id: null, client_id: client.client_id, device_id: null };
+    trace.stateless = true;
+    trace.session_touch = false;
+  }
 
-  if (msg.id === undefined) { res.writeHead(202); return res.end(); } // notification
+  trace.session_ms = elapsed(sessionStart);
+  if (msg.id === undefined) {
+    if (sid && msg.method === 'notifications/cancelled') inFlight.get(callKey(sid, msg.params?.requestId))?.abort();
+    res.writeHead(202, { 'content-length': 0 }); return res.end();
+  }
+  if (!['string','number'].includes(typeof msg.id)) return json(res, 400, {
+    jsonrpc:'2.0', id:null, error:{ code:-32600, message:'Invalid request id' },
+  });
+  const key = sid ? callKey(sid, msg.id) : null;
+  const controller = new AbortController();
+  if (key) {
+    if (inFlight.has(key)) return json(res, 400, { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Duplicate active id' } });
+    inFlight.set(key, controller);
+  }
+  const onClose = () => { if (!res.writableFinished) controller.abort(); };
+  res.once('close', onClose);
   try {
-    const mode = clientMode(client.client_id, new URL(req.url, 'http://x').searchParams.get('tools'));
-    const result = await handleRpc({ client, session, mode, headerDevice: req.headers['x-remote-device'] }, msg);
+    const mode = msg.method === 'tools/list'
+      ? clientMode(client.client_id, new URL(req.url, 'http://x').searchParams.get('tools')) : undefined;
+    const result = await handleRpc({ client, session, mode, trace, signal: controller.signal, headerDevice: req.headers['x-remote-device'] }, msg);
     json(res, 200, { jsonrpc: '2.0', id: msg.id, result });
   } catch (e) {
     json(res, 200, { jsonrpc: '2.0', id: msg.id, error: e.rpc ?? { code: -32603, message: 'Internal error' } });
     if (!e.rpc) log('ERROR', e.stack);
+  } finally {
+    res.off('close', onClose);
+    if (key) inFlight.delete(key);
   }
 }
 
 /** Send the console-managed MCP server list to a connected agent (it reconciles: start/stop/update). */
 function pushConfig(deviceId) {
   const dev = devices.get(deviceId); if (!dev) return false;
-  const backends = db.prepare('SELECT name,template,params,enabled,enabled_tools FROM device_backends WHERE device_id=? ORDER BY created_at').all(deviceId)
+  const backends = statement('SELECT name,template,params,enabled,enabled_tools FROM device_backends WHERE device_id=? ORDER BY created_at').all(deviceId)
     .map((r) => ({ name: r.name, template: r.template, params: JSON.parse(r.params), enabled: !!r.enabled, enabled_tools: r.enabled_tools ? JSON.parse(r.enabled_tools) : null }));
   dev.ws.send(JSON.stringify({ type: 'config', backends }));
   return true;
 }
 
 function revokeDevice(id) {
-  const n = db.prepare('UPDATE devices SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL').run(now(), id).changes;
+  const n = statement('UPDATE devices SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL').run(now(), id).changes;
   devices.get(id)?.ws.close(4003, 'revoked'); // drop the live connection; the agent exits on 4003
   return n;
 }
@@ -379,6 +435,7 @@ async function handleApi(req, res, url) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
+    const trace = url.pathname === '/mcp' ? traceHttp(req, res) : null;
     if (url.pathname === '/health') return json(res, 200, { status: 'ok', version: VERSION });
     if (await screenshotDownloads.handle(req, res, url)) return;
     if (await web.handle(req, res, url)) return;
@@ -386,7 +443,7 @@ const server = http.createServer(async (req, res) => {
     if (await pairing.handle(req, res, url)) return;
     if (url.pathname === '/mcp') {
       if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, mcp-session-id, mcp-protocol-version', 'access-control-allow-methods': 'POST, DELETE, OPTIONS', 'access-control-expose-headers': 'mcp-session-id, www-authenticate' }); return res.end(); }
-      return await handleMcp(req, res);
+      return await handleMcp(req, res, trace);
     }
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     json(res, 404, { error: 'not found' });
@@ -405,7 +462,7 @@ server.on('upgrade', (req, socket, head) => {
   const deviceId = req.headers['x-device-id'];
   const tok = bearer(req);
   if (!deviceId || !tok) return reject(401, 'Unauthorized');
-  const row = db.prepare('SELECT * FROM devices WHERE device_id=? AND revoked_at IS NULL').get(String(deviceId));
+  const row = statement('SELECT * FROM devices WHERE device_id=? AND revoked_at IS NULL').get(String(deviceId));
   const h = sha256(tok);
   if (!row || !safeEq(row.secret_hash, h)) { log('WARN', `device auth rejected for ${String(deviceId).slice(0, 64)}`); return reject(401, 'Unauthorized'); }
   wss.handleUpgrade(req, socket, head, (ws) => onDevice(ws, row));
@@ -418,14 +475,15 @@ function onDevice(ws, row) {
 
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw.toString()); } catch { return; }
+    if (!m || typeof m !== 'object') return;
     if (!dev) {
       if (m.type !== 'hello' || m.device_id !== deviceId || m.protocol_version !== PROTOCOL_VERSION) return ws.close(4002, 'bad hello');
       clearTimeout(helloTimer);
       devices.get(deviceId)?.ws.close(4000, 'replaced'); // newest connection wins
       const session_id = crypto.randomUUID();
-      dev = { ws, sessionId: session_id, lastSeen: Date.now(), tools: m.tools ?? [], pending: new Map(), backends: [], custom: m.custom_backends === true };
+      dev = { ws, sessionId: session_id, lastSeen: Date.now(), lastWritten: performance.now(), tools: m.tools ?? [], pending: new Map(), backends: [], custom: m.custom_backends === true };
       devices.set(deviceId, dev);
-      db.prepare('UPDATE devices SET name=COALESCE(?,name), platform=?, hostname=?, capabilities=?, last_seen=? WHERE device_id=?')
+      statement('UPDATE devices SET name=COALESCE(?,name), platform=?, hostname=?, capabilities=?, last_seen=? WHERE device_id=?')
         .run(m.name ?? null, m.platform ?? null, m.hostname ?? null, JSON.stringify((dev.tools).map((t) => t.name)), now(), deviceId);
       ws.send(JSON.stringify({ type: 'hello_ack', session_id }));
       pushConfig(deviceId);
@@ -435,7 +493,10 @@ function onDevice(ws, row) {
     }
     dev.lastSeen = Date.now();
     if (m.type === 'ping') {
-      db.prepare('UPDATE devices SET last_seen=? WHERE device_id=?').run(now(), deviceId);
+      if (performance.now() - dev.lastWritten >= TOUCH_MS && devices.get(deviceId) === dev) {
+        statement('UPDATE devices SET last_seen=? WHERE device_id=?').run(now(), deviceId);
+        dev.lastWritten = performance.now();
+      }
       return ws.send(JSON.stringify({ type: 'pong' }));
     }
     if (m.type === 'tools_changed') { if (Array.isArray(m.tools)) dev.tools = m.tools; return; }
@@ -443,9 +504,8 @@ function onDevice(ws, row) {
     if (m.type === 'response') {
       const p = dev.pending.get(m.request_id);
       if (!p) return;
-      dev.pending.delete(m.request_id); clearTimeout(p.timer);
-      if (m.error) p.reject(new RelayError(m.error.code || 'AGENT_ERROR', m.error.message || 'agent error', m.request_id));
-      else p.resolve(m.result);
+      const error = m.error ? new RelayError(m.error.code || 'AGENT_ERROR', m.error.message || 'agent error', m.request_id) : null;
+      p.finish(error, m.result, m.timing);
     }
   });
 
@@ -453,9 +513,8 @@ function onDevice(ws, row) {
     clearTimeout(helloTimer);
     if (!dev) return;
     if (devices.get(deviceId) === dev) { devices.delete(deviceId); log('INFO', `device ${deviceId} disconnected`); }
-    for (const p of dev.pending.values()) { clearTimeout(p.timer); p.reject(new RelayError('DEVICE_OFFLINE', `Device ${deviceId} is offline`, p.request_id)); }
-    dev.pending.clear();
-    db.prepare('UPDATE devices SET last_seen=? WHERE device_id=?').run(now(), deviceId);
+    for (const [id, p] of dev.pending) p.finish(new RelayError('DEVICE_OFFLINE', 'Device disconnected', id));
+    if (!devices.has(deviceId)) statement('UPDATE devices SET last_seen=? WHERE device_id=?').run(now(), deviceId);
   });
   ws.on('error', () => {});
 }
@@ -466,5 +525,15 @@ setInterval(() => {
     if (Date.now() - dev.lastSeen > cfg.pingTimeoutMs) { log('WARN', `device ${id} timed out`); dev.ws.terminate(); }
   }
 }, 5000).unref();
+
+// Match Nginx upstream keepalive_timeout (60s) with headroom so Node never closes an idle pooled socket first.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+
+// Prune abandoned MCP sessions older than 30 days once per hour.
+const SESSION_TTL_MS = 30 * 86400 * 1000;
+setInterval(() => {
+  try { statement('DELETE FROM sessions WHERE last_seen < ?').run(new Date(Date.now() - SESSION_TTL_MS).toISOString()); } catch {}
+}, 3600_000).unref();
 
 server.listen(cfg.port, cfg.host, () => log('INFO', `gateway ${VERSION} listening on ${cfg.host}:${cfg.port}`));
