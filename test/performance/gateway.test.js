@@ -223,6 +223,11 @@ test('MCP 2026-07-28 server/discover, stateless results, header validation, and 
   assert.equal(list.body.result.resultType, 'complete');
   assert.equal(list.body.result.cacheScope, 'private');
   assert.ok(Array.isArray(list.body.result.tools));
+  // Compact list stays tiny on the wire (ChatGPT re-fetches without Accept-Encoding)
+  assert.ok(JSON.stringify(list.body.result.tools).length < 24_000);
+  const echo = list.body.result.tools.find((t) => t.name === 'echo');
+  assert.equal(echo.inputSchema.properties.text?.description, undefined);
+  assert.deepEqual(echo.inputSchema.properties.device_id, { type: 'string' });
 
   const ping = await post26('tools/call', { name: 'gateway_ping', arguments: {} }, {
     'mcp-name': '=?base64?' + Buffer.from('gateway_ping').toString('base64') + '?=',

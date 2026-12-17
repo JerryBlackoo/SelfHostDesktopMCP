@@ -12,6 +12,7 @@ import { listAppResources, readAppResource } from './mcp-apps/resources.js';
 import { stripForwardedPresentation } from './mcp-apps/presentation.js';
 import { createScreenshotDownloads } from './mcp-apps/screenshot-download.js';
 import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, SHOW_DESKTOP_SCREENSHOT_TOOL, VIEWER_REFRESH_TOOL, DESKTOP_ACTION_TOOLS, DESKTOP_ACTION_NAMES, handlePreviewScreenshot, handleDesktopScreenshot, handleDesktopAction } from './mcp-apps/desktop-tools.js';
+import { compactToolForList } from './tools-list.js';
 
 const VERSION = '0.1.0';
 const PROTOCOL_VERSION = 1;
@@ -165,13 +166,6 @@ function resolveDevice(ctx, args) {
   return online.length === 1 ? online[0] : null;
 }
 
-// every routed tool accepts an optional device_id, so clients that do not keep a session still work
-const withDeviceId = (t) => ({
-  ...stripForwardedPresentation(t),
-  inputSchema: { ...t.inputSchema, type: 'object', properties: { ...(t.inputSchema?.properties ?? {}),
-    device_id: { type: 'string', description: 'Target device (see devices_list). Optional if one was chosen with device_select.' } } },
-});
-
 async function handleRpc(ctx, msg) {
   const { method, params = {} } = msg;
   const modern = ctx.modern === true;
@@ -187,10 +181,15 @@ async function handleRpc(ctx, msg) {
         cacheScope: 'public',
       };
     case 'tools/list': {
-      const extra = (list) => (list ?? []).filter((t) => t && !META.has(t.name)).map(withDeviceId);
-      const tools = ctx.mode === 'stable'
-        ? [...GATEWAY_TOOLS, ...extra(builtinSnapshot())]
-        : [...GATEWAY_TOOLS, ...extra((devices.get(resolveDevice(ctx)) ?? [...devices.values()][0])?.tools)];
+      // Compact for wire size: ChatGPT re-fetches this on every call without Accept-Encoding.
+      const extra = (list) => (list ?? []).filter((t) => t && !META.has(t.name))
+        .map((t) => compactToolForList(t, { withDevice: true }));
+      const tools = [
+        ...GATEWAY_TOOLS.map((t) => compactToolForList(t)),
+        ...(ctx.mode === 'stable'
+          ? extra(builtinSnapshot())
+          : extra((devices.get(resolveDevice(ctx)) ?? [...devices.values()][0])?.tools)),
+      ];
       return modern
         ? { resultType: 'complete', tools, ttlMs: ctx.mode === 'stable' ? 300_000 : 0, cacheScope: 'private' }
         : { tools };
