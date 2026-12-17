@@ -14,7 +14,10 @@
     "gateway": "node gateway/server.js",
     "agent": "node agent/agent.js",
     "admin": "node gateway/admin.js",
-    "test": "node apps/desktop-viewer/build.js && node --test test/*.test.js",
+    "test": "node apps/desktop-viewer/build.js && node --test test/*.test.js test/performance/*.test.js",
+    "test:perf": "node --test test/performance/*.test.js",
+    "bench": "node scripts/benchmark.js",
+    "check:proxy": "node scripts/check-proxy.js",
     "build:viewer": "node apps/desktop-viewer/build.js"
   },
   "dependencies": {
