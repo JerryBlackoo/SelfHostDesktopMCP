@@ -9,6 +9,7 @@ import WebSocket from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { loadPolicy, check } from './policy.js';
+import { batchTools, runBatch } from './batch.js';
 import { resolveBackend } from './backends.js';
 import { desktopConn } from './desktop/index.js';
 import { sessionEnvironment } from './desktop/session-detector.js';
@@ -118,7 +119,7 @@ async function connectStdio(command, onExit) {
   transport.onclose = () => { if (!shuttingDown) onExit(); };
   return {
     listTools: async () => (await client.listTools()).tools,
-    callTool: (name, a, timeout) => client.callTool({ name, arguments: a }, undefined, { timeout, resetTimeoutOnProgress: true }),
+    callTool: (name, a, timeout, signal) => client.callTool({ name, arguments: a }, undefined, { timeout, signal, resetTimeoutOnProgress: true }),
     close: () => client.close(),
   };
 }
@@ -151,7 +152,18 @@ function rebuild() {
     }
   }
 }
-const exposedTools = () => [...routes.values()].map((r) => r.tool);
+const pingTool = {
+  name: 'agent_ping', description: 'Measure the selected device connection without starting a command.',
+  inputSchema: { type: 'object', properties: {} },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+const nativeTools = () => [pingTool, ...batchTools.filter(t => {
+  if (t.name === 'read_only_batch') return ['list_directory', 'read_file', 'get_file_info'].some(n => routes.has(n));
+  return routes.has('read_file') && (t.name !== 'read_project_context' || routes.has('list_directory'));
+})].filter(t => !policy.blocked_tools.includes(t.name));
+const exposedTools = (builtin = false) => [
+  ...nativeTools(), ...[...routes.values()].filter(r => !builtin || r.slot.builtin).map(r => r.tool),
+];
 const statusList = () => [...slots.values()].map((s) => ({
   name: s.name, builtin: !!s.builtin, local: !!s.local, template: s.template, status: s.status, error: s.error ?? null, prefix: s.prefix,
   tools: s.tools.map((t) => ({ name: t.name, description: String(t.description || '').slice(0, 160) })), enabled: enabledNames(s),
@@ -223,8 +235,10 @@ async function startBuiltin() {
 
 // ---- gateway connection ---------------------------------------------------------
 let backoff = 1000;
+let batches = 0;
 async function connect() {
   const ws = new WebSocket(cfg.gateway, { handshakeTimeout: HANDSHAKE_MS, headers: { authorization: `Bearer ${cfg.device_secret}`, 'x-device-id': cfg.device_id } });
+  const active = new Map();
   let pingTimer, watchdog, lastRx = Date.now(), lastTick = Date.now();
 
   ws.on('open', () => {
@@ -232,7 +246,7 @@ async function connect() {
     ws.send(JSON.stringify({
       type: 'hello', device_id: cfg.device_id, protocol_version: PROTOCOL_VERSION,
       name: cfg.name, platform: `${process.platform}-${process.arch}`, hostname: os.hostname(),
-      tools: exposedTools(), builtin_tools: [...routes.values()].filter((r) => r.slot.builtin).map((r) => r.tool), custom_backends: policy.allow_custom_backends,
+      tools: exposedTools(), builtin_tools: exposedTools(true), custom_backends: policy.allow_custom_backends,
     }));
     tx({ type: 'backends_status', backends: statusList() });
     pingTimer = setInterval(() => {
@@ -255,29 +269,81 @@ async function connect() {
     lastRx = Date.now();
     if (m.type === 'hello_ack') { backoff = 1000; return log('INFO', `connected to gateway (session ${m.session_id})`); } // only a completed handshake resets the backoff
     if (m.type === 'config') { queue = queue.then(() => reconcile(Array.isArray(m.backends) ? m.backends : [])).catch((e) => log('ERROR', `reconcile: ${e.message}`)); return; }
-    if (m.type !== 'request') return;
-    const reply = (body) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'response', request_id: m.request_id, ...body }));
+    if (m.type === 'cancel') { active.get(m.request_id)?.abort(); return; }
+    if (m.type !== 'request' || typeof m.request_id !== 'string' || active.has(m.request_id)) return;
+    const started = performance.now();
+    const timing = { received_ms: Date.now() };
+    const controller = new AbortController();
+    const { signal } = controller;
+    const reply = (body) => {
+      if (signal.aborted || ws.readyState !== WebSocket.OPEN) return;
+      timing.finished_ms = Date.now();
+      timing.agent_ms = performance.now() - started;
+      timing.buffered_bytes = ws.bufferedAmount;
+      ws.send(JSON.stringify({ type: 'response', request_id: m.request_id, trace_id: m.trace_id, timing, ...body }));
+    };
+    if (active.size >= 64 || ws.bufferedAmount >= 4 * 1024 * 1024)
+      return reply({ error: { code: 'DEVICE_BUSY', message: 'Device queue is full' } });
+    active.set(m.request_id, controller);
     try {
       if (m.method === 'tools/list') return reply({ result: { tools: exposedTools() } });
       if (m.method === 'tools/call') {
+        if (m.params.name === 'agent_ping') {
+          if (check(policy, 'agent_ping')) return reply({ error: { code: 'POLICY_DENIED', message: 'Probe disabled' } });
+          return reply({ result: { content: [{ type: 'text', text: JSON.stringify({
+            ok: true, trace_id: m.trace_id, request_id: m.request_id, received_ms: timing.received_ms,
+          }) }] } });
+        }
+        if (batchTools.some(t => t.name === m.params.name)) {
+          if (batches >= 2) return reply({ error: { code: 'DEVICE_BUSY', message: 'Two batches already active' } });
+          const slot = slots.get('desktop-commander');
+          const enabled = new Set([...routes.values()].filter(r => r.slot === slot).map(r => r.real));
+          const start = performance.now();
+          batches++;
+          try {
+            const result = await runBatch({
+              policy, enabled, signal, trusted: cfg.git_status_roots,
+              call: (...args) => slot.conn.callTool(...args),
+            }, m.params.name, m.params.arguments ?? {});
+            timing.backend_ms = performance.now() - start;
+            return reply({ result });
+          } catch (err) {
+            return reply({ error: { code: err.code || 'BATCH_ERROR', message: 'Batch request failed' } });
+          } finally { batches--; }
+        }
         const route = routes.get(m.params.name);
         if (!route) return reply({ error: { code: 'UNKNOWN_TOOL', message: `unknown tool ${String(m.params.name).slice(0, 80)}` } });
         const args = m.params.arguments ?? {};
         const denied = check(policy, route.real, args);
         if (denied) { log('WARN', `policy denied ${m.params.name}: ${denied}`); return reply({ error: { code: 'POLICY_DENIED', message: `Blocked by device policy: ${denied}` } }); }
         const t = Number(args.timeout_ms);
-        const result = await route.slot.conn.callTool(route.real, args, Number.isFinite(t) ? t + 4000 : 60_000);
+        const backendStart = performance.now();
+        let result;
+        try {
+          result = await route.slot.conn.callTool(route.real, args, Number.isFinite(t) ? t + 4000 : 60_000, signal);
+        } finally { timing.backend_ms = performance.now() - backendStart; }
+        // The gateway reconstructs the requested model/UI targets from the content image.
+        if (route.slot.name === 'desktop' && route.real === 'desktop_screenshot' && m.compact_image === true) {
+          const image = result.content?.find(c => c.type === 'image');
+          if (image?.data && result.structuredContent) {
+            timing.image_bytes_saved = (result.structuredContent.image_data_url?.length ?? 0) + (result._meta?.screenshot?.data?.length ?? 0);
+            delete result.structuredContent.image_data_url;
+            if (result._meta) delete result._meta.screenshot;
+          }
+        }
         return reply({ result });
       }
       reply({ error: { code: 'UNSUPPORTED_METHOD', message: m.method } });
     } catch (e) {
       reply({ error: { code: e.code && typeof e.code === 'string' ? e.code : 'TOOL_ERROR', message: e.message } });
-    }
+    } finally { active.delete(m.request_id); }
   });
 
   ws.on('unexpected-response', (_req, res) => log('ERROR', `gateway rejected connection: HTTP ${res.statusCode}`));
   ws.on('error', (e) => log('WARN', `ws error: ${e.message}`));
   ws.on('close', (code) => {
+    for (const controller of active.values()) controller.abort();
+    active.clear();
     clearInterval(pingTimer); clearInterval(watchdog); if (sock === ws) sock = null;
     if (code === 4003) { log('ERROR', 'device revoked; exiting'); process.exit(3); }
     log('INFO', `disconnected (${code}); retry in ${backoff / 1000}s`);
