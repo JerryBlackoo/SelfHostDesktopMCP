@@ -15,8 +15,15 @@ import { PREVIEW_SCREENSHOT_TOOL, DESKTOP_SCREENSHOT_TOOL, SHOW_DESKTOP_SCREENSH
 
 const VERSION = '0.1.0';
 const PROTOCOL_VERSION = 1;
-const MCP_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const MODERN_VERSION = '2026-07-28';
+const LEGACY_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const MCP_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
 const MAX_BODY = 4 * 1024 * 1024;
+const SERVER_CAPABILITIES = {
+  tools: { listChanged: false },
+  resources: { listChanged: false },
+  extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+};
 
 // ---- config: flags > env > defaults ---------------------------------------
 const flag = (n, d) => {
@@ -167,24 +174,45 @@ const withDeviceId = (t) => ({
 
 async function handleRpc(ctx, msg) {
   const { method, params = {} } = msg;
+  const modern = ctx.modern === true;
   switch (method) {
-    case 'ping': return {};
+    case 'ping': return modern ? { resultType: 'complete' } : {};
+    case 'server/discover':
+      return {
+        resultType: 'complete',
+        supportedVersions: MCP_VERSIONS,
+        capabilities: SERVER_CAPABILITIES,
+        _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'remote-mcp-gateway', version: VERSION } },
+        ttlMs: 3600_000,
+        cacheScope: 'public',
+      };
     case 'tools/list': {
       const extra = (list) => (list ?? []).filter((t) => t && !META.has(t.name)).map(withDeviceId);
-      if (ctx.mode === 'stable') return { tools: [...GATEWAY_TOOLS, ...extra(builtinSnapshot())] };
-      const dev = devices.get(resolveDevice(ctx)) ?? [...devices.values()][0]; // 'all': whatever the selected device exposes right now
-      return { tools: [...GATEWAY_TOOLS, ...extra(dev?.tools)] };
+      const tools = ctx.mode === 'stable'
+        ? [...GATEWAY_TOOLS, ...extra(builtinSnapshot())]
+        : [...GATEWAY_TOOLS, ...extra((devices.get(resolveDevice(ctx)) ?? [...devices.values()][0])?.tools)];
+      return modern
+        ? { resultType: 'complete', tools, ttlMs: ctx.mode === 'stable' ? 300_000 : 0, cacheScope: 'private' }
+        : { tools };
     }
-    case 'tools/call': return callTool(ctx, params);
-    case 'resources/list': return { resources: listAppResources() };
+    case 'tools/call': {
+      const result = await callTool(ctx, params);
+      return modern ? { ...result, resultType: 'complete' } : result;
+    }
+    case 'resources/list': {
+      const resources = listAppResources();
+      return modern ? { resultType: 'complete', resources, ttlMs: 300_000, cacheScope: 'public' } : { resources };
+    }
     case 'resources/read': {
       const body = readAppResource(params.uri, cfg.publicUrl);
       log('INFO', 'resources/read desktop-viewer ' + (body ? 'hit' : 'miss'));
       if (!body) throw rpcError(-32602, `Unknown resource: ${String(params.uri ?? '').slice(0, 80)}`);
-      return body;
+      return modern ? { ...body, resultType: 'complete', ttlMs: 300_000, cacheScope: 'public' } : body;
     }
-    case 'resources/templates/list': return { resourceTemplates: [] };
-    case 'prompts/list': return { prompts: [] };
+    case 'resources/templates/list':
+      return modern ? { resultType: 'complete', resourceTemplates: [], ttlMs: 300_000, cacheScope: 'public' } : { resourceTemplates: [] };
+    case 'prompts/list':
+      return modern ? { resultType: 'complete', prompts: [], ttlMs: 300_000, cacheScope: 'public' } : { prompts: [] };
     default: throw rpcError(-32601, `Method not found: ${method}`);
   }
 }
@@ -311,12 +339,18 @@ async function readBody(req) {
 }
 
 const KNOWN_RPC = new Set([
-  'initialize', 'tools/call', 'tools/list', 'ping',
+  'initialize', 'server/discover', 'tools/call', 'tools/list', 'ping',
   'notifications/initialized', 'notifications/cancelled',
   'resources/list', 'resources/read', 'resources/templates/list',
   'prompts/list', 'prompts/get', 'roots/list', 'logging/setLevel', 'completion/complete',
 ]);
 const SAFE_RPC = /^[a-z][a-zA-Z0-9_./-]{0,47}$/;
+const SAFE_VER = /^[0-9a-zA-Z._-]{1,32}$/;
+function decodeMcpHeader(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/.exec(value);
+  return m ? Buffer.from(m[1], 'base64').toString('utf8') : value;
+}
 
 async function handleMcp(req, res, trace) {
   const authStart = performance.now();
@@ -342,8 +376,43 @@ async function handleMcp(req, res, trace) {
     if (KNOWN_RPC.has(msg.method)) trace.rpc = msg.method;
     else if (SAFE_RPC.test(msg.method)) trace.rpc_method = msg.method;
   }
+
+  // MCP 2026-07-28 per-request protocol version negotiation & header validation
+  const hdrVer = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : '';
+  const metaVer = typeof msg.params?._meta?.['io.modelcontextprotocol/protocolVersion'] === 'string'
+    ? msg.params._meta['io.modelcontextprotocol/protocolVersion'].trim() : '';
+  let modern = false;
+  if (msg.method === 'server/discover' || metaVer || hdrVer === MODERN_VERSION) {
+    if (hdrVer && metaVer && hdrVer !== metaVer) {
+      trace.rpc_error = -32020;
+      return json(res, 400, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32020, message: 'Header mismatch: MCP-Protocol-Version does not match _meta protocolVersion' } });
+    }
+    const reqVer = hdrVer || metaVer || MODERN_VERSION;
+    if (SAFE_VER.test(reqVer)) trace.protocol_version = reqVer;
+    if (!MCP_VERSIONS.includes(reqVer)) {
+      trace.rpc_error = -32022;
+      return json(res, 400, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32022, message: 'Unsupported protocol version', data: { supported: MCP_VERSIONS, requested: reqVer } } });
+    }
+    modern = reqVer === MODERN_VERSION;
+    if (modern) {
+      const hdrMethod = req.headers['mcp-method'];
+      if (typeof hdrMethod === 'string' && hdrMethod !== msg.method) {
+        trace.rpc_error = -32020;
+        return json(res, 400, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32020, message: 'Header mismatch: Mcp-Method does not match body method' } });
+      }
+      const hdrName = req.headers['mcp-name'];
+      if (typeof hdrName === 'string' && ['tools/call', 'resources/read', 'prompts/get'].includes(msg.method)) {
+        const expected = msg.method === 'resources/read' ? msg.params?.uri : msg.params?.name;
+        if (decodeMcpHeader(hdrName) !== expected) {
+          trace.rpc_error = -32020;
+          return json(res, 400, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32020, message: 'Header mismatch: Mcp-Name does not match body parameter' } });
+        }
+      }
+    }
+  }
+
   const sessionStart = performance.now();
-  // initialize: create session
+  // initialize: create session (legacy lifecycle 2024-11-05..2025-06-18)
   if (msg.method === 'initialize') {
     const session_id = crypto.randomUUID();
     statement('INSERT INTO sessions (session_id,client_id,created_at,last_seen) VALUES (?,?,?,?)').run(session_id, client.client_id, now(), now());
@@ -353,27 +422,23 @@ async function handleMcp(req, res, trace) {
     return json(res, 200, {
       jsonrpc: '2.0', id: msg.id,
       result: {
-        protocolVersion: MCP_VERSIONS.includes(asked) ? asked : MCP_VERSIONS[0],
-        capabilities: {
-          tools: { listChanged: false },
-          resources: { listChanged: false },
-          extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
-        },
+        protocolVersion: LEGACY_VERSIONS.includes(asked) ? asked : LEGACY_VERSIONS[0],
+        capabilities: SERVER_CAPABILITIES,
         serverInfo: { name: 'remote-mcp-gateway', version: VERSION },
       },
     }, { 'mcp-session-id': session_id });
   }
 
   let session;
-  if (sid) {
-    session = statement('SELECT * FROM sessions WHERE session_id=? AND client_id=?').get(sid, client.client_id);
+  const activeSid = modern ? null : sid;
+  if (activeSid) {
+    session = statement('SELECT * FROM sessions WHERE session_id=? AND client_id=?').get(activeSid, client.client_id);
     if (!session) return json(res, 404, { jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32000, message: 'Unknown session' } });
     const age = Date.now() - Date.parse(session.last_seen);
     trace.session_touch = !Number.isFinite(age) || age < 0 || age >= TOUCH_MS;
-    if (trace.session_touch) statement('UPDATE sessions SET last_seen=? WHERE session_id=?').run(now(), sid);
+    if (trace.session_touch) statement('UPDATE sessions SET last_seen=? WHERE session_id=?').run(now(), activeSid);
   } else {
-    // Allow stateless Streamable HTTP calls for already-authenticated clients (e.g. OpenAI MCP workers)
-    // instead of rejecting with 400 and forcing a 4-RTT initialize/initialized/GET/call cascade per call.
+    // Modern MCP 2026-07-28 is stateless by design; also allow stateless authenticated legacy POSTs.
     session = { session_id: null, client_id: client.client_id, device_id: null };
     trace.stateless = true;
     trace.session_touch = false;
@@ -381,13 +446,13 @@ async function handleMcp(req, res, trace) {
 
   trace.session_ms = elapsed(sessionStart);
   if (msg.id === undefined) {
-    if (sid && msg.method === 'notifications/cancelled') inFlight.get(callKey(sid, msg.params?.requestId))?.abort();
+    if (activeSid && msg.method === 'notifications/cancelled') inFlight.get(callKey(activeSid, msg.params?.requestId))?.abort();
     res.writeHead(202, { 'content-length': 0 }); return res.end();
   }
   if (!['string','number'].includes(typeof msg.id)) return json(res, 400, {
     jsonrpc:'2.0', id:null, error:{ code:-32600, message:'Invalid request id' },
   });
-  const key = sid ? callKey(sid, msg.id) : null;
+  const key = activeSid ? callKey(activeSid, msg.id) : null;
   const controller = new AbortController();
   if (key) {
     if (inFlight.has(key)) return json(res, 400, { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Duplicate active id' } });
@@ -398,11 +463,12 @@ async function handleMcp(req, res, trace) {
   try {
     const mode = msg.method === 'tools/list'
       ? clientMode(client.client_id, new URL(req.url, 'http://x').searchParams.get('tools')) : undefined;
-    const result = await handleRpc({ client, session, mode, trace, signal: controller.signal, headerDevice: req.headers['x-remote-device'] }, msg);
+    const result = await handleRpc({ client, session, mode, modern, trace, signal: controller.signal, headerDevice: req.headers['x-remote-device'] }, msg);
     json(res, 200, { jsonrpc: '2.0', id: msg.id, result });
   } catch (e) {
     if (e.rpc) trace.rpc_error = e.rpc.code;
-    json(res, 200, { jsonrpc: '2.0', id: msg.id, error: e.rpc ?? { code: -32603, message: 'Internal error' } });
+    const httpStatus = modern && e.rpc?.code === -32601 ? 404 : 200;
+    json(res, httpStatus, { jsonrpc: '2.0', id: msg.id, error: e.rpc ?? { code: -32603, message: 'Internal error' } });
     if (!e.rpc) log('ERROR', e.stack);
   } finally {
     res.off('close', onClose);
@@ -453,7 +519,7 @@ const server = http.createServer(async (req, res) => {
     if (await oauth.handle(req, res, url)) return;
     if (await pairing.handle(req, res, url)) return;
     if (url.pathname === '/mcp') {
-      if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, mcp-session-id, mcp-protocol-version', 'access-control-allow-methods': 'POST, DELETE, OPTIONS', 'access-control-expose-headers': 'mcp-session-id, www-authenticate' }); return res.end(); }
+      if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name', 'access-control-allow-methods': 'POST, DELETE, OPTIONS', 'access-control-expose-headers': 'mcp-session-id, www-authenticate' }); return res.end(); }
       return await handleMcp(req, res, trace);
     }
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);

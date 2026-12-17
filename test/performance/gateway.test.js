@@ -183,3 +183,95 @@ test('tool_call unwraps gateway_ping, attaches trace_id to tool errors, and trac
   assert.equal(traces.get(bad.trace).rpc_method, undefined);
   assert.ok(!JSON.stringify(traces.get(bad.trace)).includes(secret));
 });
+test('MCP 2026-07-28 server/discover, stateless results, header validation, and legacy coexistence', async t => {
+  const e = await lab();
+  t.after(e.close);
+  const { db, traces, address, client } = e;
+  const sessionsBefore = db.prepare('select count(*) as n from sessions').get().n;
+  const meta26 = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+  const post26 = async (method, params = {}, headers = {}) => {
+    const res = await fetch(address + '/mcp', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer ' + client,
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': method,
+        ...headers,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'm1', method, params: { _meta: meta26, ...params } }),
+    });
+    return { status: res.status, trace: res.headers.get('x-request-id'), body: await res.json() };
+  };
+
+  // server/discover advertises 2026-07-28 + capabilities + cache hints without creating sessions
+  const disc = await post26('server/discover');
+  assert.equal(disc.status, 200);
+  assert.equal(disc.body.result.resultType, 'complete');
+  assert.equal(disc.body.result.supportedVersions[0], '2026-07-28');
+  assert.ok(disc.body.result.supportedVersions.includes('2025-06-18'));
+  assert.equal(disc.body.result._meta['io.modelcontextprotocol/serverInfo'].name, 'remote-mcp-gateway');
+  assert.ok(disc.body.result.ttlMs > 0);
+  assert.equal(disc.body.result.cacheScope, 'public');
+  await until(() => traces.has(disc.trace));
+  assert.equal(traces.get(disc.trace).rpc, 'server/discover');
+  assert.equal(traces.get(disc.trace).protocol_version, '2026-07-28');
+
+  // Modern stateless calls return resultType: complete and ignore stale Mcp-Session-Id headers
+  const list = await post26('tools/list', {}, { 'mcp-session-id': 'stale-ignored-in-2026' });
+  assert.equal(list.status, 200);
+  assert.equal(list.body.result.resultType, 'complete');
+  assert.equal(list.body.result.cacheScope, 'private');
+  assert.ok(Array.isArray(list.body.result.tools));
+
+  const ping = await post26('tools/call', { name: 'gateway_ping', arguments: {} }, {
+    'mcp-name': '=?base64?' + Buffer.from('gateway_ping').toString('base64') + '?=',
+  });
+  assert.equal(ping.status, 200);
+  assert.equal(ping.body.result.resultType, 'complete');
+  assert.equal(JSON.parse(ping.body.result.content[0].text).ok, true);
+
+  const errCall = await post26('tools/call', { name: 'tool_call', arguments: { name: 'devices_list' } }, { 'mcp-name': 'tool_call' });
+  assert.equal(errCall.status, 200);
+  assert.equal(errCall.body.result.resultType, 'complete');
+  assert.equal(errCall.body.result.isError, true);
+
+  for (const [m, key] of [['resources/list', 'resources'], ['resources/templates/list', 'resourceTemplates'], ['prompts/list', 'prompts']]) {
+    const r = await post26(m);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.result.resultType, 'complete');
+    assert.equal(r.body.result.cacheScope, 'public');
+    assert.ok(Array.isArray(r.body.result[key]));
+  }
+  assert.equal((await post26('ping')).body.result.resultType, 'complete');
+
+  // Unknown method on 2026-07-28 returns HTTP 404 + JSON-RPC -32601
+  const missing = await post26('unknown/method');
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error.code, -32601);
+
+  // Header mismatch returns HTTP 400 + JSON-RPC -32020
+  const verMismatch = await post26('ping', {}, { 'mcp-protocol-version': '2025-06-18' });
+  assert.equal(verMismatch.status, 400);
+  assert.equal(verMismatch.body.error.code, -32020);
+  const nameMismatch = await post26('tools/call', { name: 'gateway_ping' }, { 'mcp-name': 'other_tool' });
+  assert.equal(nameMismatch.status, 400);
+  assert.equal(nameMismatch.body.error.code, -32020);
+
+  // Unsupported protocol version returns HTTP 400 + JSON-RPC -32022 with supported list
+  const unsup = await fetch(address + '/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + client, 'mcp-protocol-version': '2099-01-01' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 'u1', method: 'server/discover', params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '2099-01-01' } } }),
+  });
+  assert.equal(unsup.status, 400);
+  const unsupBody = await unsup.json();
+  assert.equal(unsupBody.error.code, -32022);
+  assert.ok(unsupBody.error.data.supported.includes('2026-07-28'));
+
+  // Zero sessions were created by 2026-07-28 requests; legacy initialize still negotiates 2025-06-18
+  assert.equal(db.prepare('select count(*) as n from sessions').get().n, sessionsBefore);
+  const legacyInit = await e.rpc('initialize', { protocolVersion: '2025-06-18' });
+  assert.equal(legacyInit.body.result.protocolVersion, '2025-06-18');
+  assert.equal(legacyInit.body.result.resultType, undefined);
+});
