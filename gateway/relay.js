@@ -13,6 +13,7 @@ export class RelayError extends Error {
 export function relayTo(dev, method, params, timeout, trace, signal) {
   const request_id = 'req_' + randomBytes(12).toString('hex');
   trace.request_id = request_id;
+  trace.relay_span_id = randomBytes(8).toString('hex');
   return new Promise((resolve, reject) => {
     const error = (code, msg) => new RelayError(code, msg, request_id);
     if (!dev || dev.ws.readyState !== 1) return reject(error('DEVICE_OFFLINE', 'Device is offline'));
@@ -43,7 +44,7 @@ export function relayTo(dev, method, params, timeout, trace, signal) {
     const failed = () => finish(error('SEND_FAILED', 'Could not send device request'));
     try {
       trace.sent_ms = Date.now();
-      ws.send(JSON.stringify({ type: 'request', request_id, trace_id: trace.trace_id, method, params,
+      ws.send(JSON.stringify({ type: 'request', request_id, trace_id: trace.trace_id, parent_span_id: trace.relay_span_id, method, params,
         ...(params?.name === 'desktop_screenshot' && { compact_image: true }) }),
         err => { if (err) failed(); else trace.send_ms = elapsed(start); });
     } catch { failed(); }

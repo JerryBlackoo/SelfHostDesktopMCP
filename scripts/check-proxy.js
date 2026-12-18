@@ -40,7 +40,11 @@ try {
       await until(() => traces.has(r.trace));
       const log = fs.readFileSync(home + '/perf.log','utf8');
       assert.doesNotMatch(log,/hidden-marker|rejected|Bearer/);
-      assert.ok(log.trim().split('\n').map(JSON.parse).some(e => e.trace_id === r.trace && e.status === 200));
+      const edge = log.trim().split('\n').map(JSON.parse).find(e => e.trace_id === r.trace);
+      assert.equal(edge?.status,200);
+      assert.equal(edge.rpc,'tools/call');
+      assert.equal(edge.kind,name === 'echo' ? 'other' : name);
+      assert.ok(edge.request_length > 0 && edge.http_version && edge.connection);
       assert.ok(traces.get(r.trace).connection_requests > 1);
     }
     const probe = await promisify(execFile)('python3', ['scripts/probe.py',base,'--device','lab','-n','3'],
@@ -57,6 +61,7 @@ try {
     assert.equal(clients.filter(r => r.kind === "initialize").length,1);
     assert.ok(!probe.stdout.includes(fixture.client));
     assert.equal(report.duplicate_ids,0);
+    assert.equal(report.by_kind['legacy/agent_ping/warm-run'].total_ms.n,3);
     console.log('PASS probe tooling and 7 client/edge/gateway correlations');
     console.log('PASS nginx -t, auth, API isolation, WS, HTTP reuse, redaction and trace correlation');
   } finally {
