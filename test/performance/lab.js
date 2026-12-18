@@ -33,7 +33,7 @@ export async function lab({ root = process.cwd(), commander, policy = {}, agent 
   const client = newSecret(), device = newSecret();
   db.prepare("INSERT INTO client_tokens VALUES ('lab',?,0,?,NULL)").run(sha256(client), now());
   db.prepare("INSERT INTO devices(device_id,secret_hash,created_at) VALUES ('lab',?,?)").run(sha256(device), now());
-  const children = [], traces = new Map();
+  const children = [], traces = new Map(), resources = [], loopMetrics = [];
   let connections = 0, disconnects = 0;
   function run(file, args, cwd) {
     const child = spawn(process.execPath, [file, ...args], { cwd, stdio: ['ignore','pipe','pipe'], detached: process.platform !== 'win32',
@@ -51,6 +51,11 @@ export async function lab({ root = process.cwd(), commander, policy = {}, agent 
         if (!line.startsWith('{')) continue;
         try {
           const event = JSON.parse(line);
+          if (event.type === 'mcp_resources' || event.type === 'mcp_loop') {
+            const target = event.type === 'mcp_resources' ? resources : loopMetrics;
+            target.push(event);
+            if (target.length > 3000) target.shift();
+          }
           if (event.type === 'mcp_http') {
             traces.set(event.trace_id, event);
             if (traces.size > 3000) traces.delete(traces.keys().next().value);
@@ -136,6 +141,6 @@ export async function lab({ root = process.cwd(), commander, policy = {}, agent 
       run('agent/agent.js', ['--config',config,...(commander ? [] : ['--mock'])], agentRoot);
       await until(() => connections > 0, commander ? 35000 : 12000);
     }
-    return { call, rpc, sid, home, db, address, base, device, client, traces, switchGateway, close, stats: () => ({ connections, disconnects }) };
+    return { call, rpc, sid, home, db, address, base, device, client, traces, resources, loopMetrics, switchGateway, close, stats: () => ({ connections, disconnects }) };
   } catch (err) { await close(); throw err; }
 }

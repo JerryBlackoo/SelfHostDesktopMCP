@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { relayTo, RelayError } from '../../gateway/relay.js';
-import { monitorLoop } from '../../gateway/performance.js';
+import { monitorLoop, monitorResources, recordResourceTraffic } from '../../gateway/performance.js';
 
 function fixture() {
   const frames = [], pending = new Map();
@@ -63,4 +63,21 @@ test('timeout, abort, late answer and disconnect settle exactly once', async () 
   pending.get(frames.at(-1).request_id).finish(new RelayError('DEVICE_OFFLINE','offline'));
   await assert.rejects(last,{code:'DEVICE_OFFLINE'});
   assert.equal(pending.size,0);
+});
+
+test('resource sampling reports CPU, memory, GC and application byte counters; stops cleanly', async () => {
+  const events = [];
+  const stop = monitorResources(40, e=>events.push(e));
+  recordResourceTraffic(128, 256);
+  await sleep(100);
+  stop();
+  const count = events.length;
+  assert.ok(count > 0);
+  assert.equal(events.reduce((n,e)=>n+e.requests,0),1);
+  assert.equal(events.reduce((n,e)=>n+e.request_bytes,0),128);
+  assert.equal(events.reduce((n,e)=>n+e.response_bytes,0),256);
+  assert.ok(events.every(e=>e.type==='mcp_resources' && e.cpu_pct_one_core>=0 &&
+    e.rss_bytes>0 && e.heap_used_bytes>0 && e.gc_count>=0 && e.gc_ms>=0));
+  await sleep(60);
+  assert.equal(events.length,count);
 });

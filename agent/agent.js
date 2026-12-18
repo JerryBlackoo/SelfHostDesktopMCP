@@ -3,6 +3,7 @@
 //   agent.js init --gateway wss://host/device --device-id ID --secret S
 //   agent.js [run] [--config PATH] [--gateway URL] [--mock]
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
@@ -272,7 +273,9 @@ async function connect() {
     if (m.type === 'cancel') { active.get(m.request_id)?.abort(); return; }
     if (m.type !== 'request' || typeof m.request_id !== 'string' || active.has(m.request_id)) return;
     const started = performance.now();
-    const timing = { received_ms: Date.now() };
+    const timing = { received_ms: Date.now(), span_id: randomBytes(8).toString('hex'),
+      ...((typeof m.parent_span_id === 'string' && /^[a-f0-9]{16}$/.test(m.parent_span_id)) &&
+        { parent_span_id: m.parent_span_id }) };
     const controller = new AbortController();
     const { signal } = controller;
     const reply = (body) => {

@@ -9,4 +9,6 @@ log_format rmcp_timing escape=json
     '"total_s":"$request_time","connect_s":"$upstream_connect_time",'
     '"header_s":"$upstream_header_time","upstream_s":"$upstream_response_time",'
     '"connection_requests":"$connection_requests","tls_reused":"$ssl_session_reused",'
-    '"status":$status,"response_bytes":$body_bytes_sent}';
+    '"status":$status,"response_bytes":$body_bytes_sent,'
+    '"request_length":$request_length,"http_version":"$server_protocol","connection":"$connection",'
+    '"rpc":"$upstream_http_x_rmcp_rpc","kind":"$upstream_http_x_rmcp_tool_kind"}';

@@ -108,3 +108,62 @@ test('project limits all paths, filters denied names, discovers tests and requir
   ctx.policy.blocked_tools.push('start_process');
   assert.equal((await call(args,'read_project_context')).gitError,'POLICY_DENIED');
 });
+test('bounded project discovery supports depth, globs, ignored dirs and explicit files without escaping root', async t => {
+  const {root,at,ctx,call,calls} = fixture(t);
+  for (const dir of ['src','src/nested','node_modules','dist']) fs.mkdirSync(at(dir));
+  for (const file of ['src/index.ts','src/nested/util.ts','src/nested/util.test.ts','src/skip.ts','node_modules/huge.js','dist/build.js']) {
+    fs.writeFileSync(at(file),'content: '+file);
+  }
+  fs.symlinkSync(path.dirname(root),at('outside-dir'),'dir');
+  const previous = ctx.call;
+  ctx.call = async (name,args,...rest) => {
+    if (name !== 'list_directory') return previous(name,args,...rest);
+    calls.push({name,args});
+    const text = fs.readdirSync(args.path).sort().map(name =>
+      '['+(fs.statSync(path.join(args.path,name)).isDirectory()?'DIR':'FILE')+'] '+name).join('\n');
+    return {content:[{type:'text',text}]};
+  };
+  const shallow = await call({root},'read_project_context');
+  assert.ok(shallow.directory.content.includes('[DIR] src'));
+  assert.ok(!shallow.directory.content.includes('src/index.ts'));
+  assert.ok(shallow.directory.skipped.depthLimit > 0);
+  const deep = await call({root,depth:3,include:['**/*.ts'],exclude:['src/skip.ts','**/*.test.ts'],
+    files:[{path:'src/skip.ts'}]},'read_project_context');
+  assert.deepEqual(deep.files.map(f=>f.path),['src/skip.ts','src/index.ts','src/nested/util.ts']);
+  assert.ok(deep.directory.content.includes('[FILE] src/nested/util.ts'));
+  for (const ignored of ['node_modules','dist','.git','outside-dir','private','secret','escape','src/skip.ts','util.test.ts']) {
+    assert.ok(!deep.directory.content.includes(ignored),ignored);
+  }
+  assert.ok(deep.directory.skipped.excluded > 0 && deep.directory.skipped.denied > 0);
+  assert.ok(deep.files.every(f=>f.content.startsWith('content:')));
+  assert.ok(!calls.some(c=>c.args.path.includes('outside-dir') || c.args.path.includes('node_modules')));
+  const defaultAuto = await call({root,depth:2},'read_project_context');
+  assert.ok(defaultAuto.files.some(f=>f.path==='src/index.ts'));
+  const bounded = await call({root,depth:4,maxTotalBytes:12},'read_project_context');
+  assert.ok(bounded.directory.truncated);
+  assert.ok(bounded.directory.skipped.byteLimit > 0);
+  assert.ok(bounded.totalBytes <= 12);
+  for (const args of [{depth:0},{depth:5},{include:['../outside']},{exclude:['/tmp/**']},{include:['{a,b}']},{include:Array(21).fill('*')}])
+    await assert.rejects(call({root,...args},'read_project_context'),{code:'INVALID_ARGUMENT'});
+});
+
+test('conditional versions never skip backend authorization, including after policy changes', async t => {
+  const {at,ctx,call,calls} = fixture(t);
+  const item = {path:at('a.txt'),length:1};
+  const first = (await call({files:[item]})).files[0];
+  assert.ok(first.version);
+  const readAgain = {...item,ifVersion:first.version};
+  const prior = calls.length;
+  assert.equal((await call({files:[readAgain]})).files[0].unchanged,true);
+  assert.equal(calls.length,prior+1);
+  // The downstream backend may revoke its own allowedDirectories independently.
+  ctx.call = async () => ({isError:true,content:[{type:'text',text:'denied'}]});
+  const revoked = (await call({files:[readAgain]})).files[0];
+  assert.equal(revoked.error,'BACKEND_ERROR');
+  assert.equal(revoked.unchanged,undefined);
+  assert.equal(revoked.version,undefined);
+  ctx.enabled.delete('read_file');
+  assert.equal((await call({files:[readAgain]})).files[0].error,'TOOL_DISABLED');
+  fs.unlinkSync(item.path);
+  assert.equal((await call({files:[readAgain]})).files[0].error,'NOT_FOUND');
+});

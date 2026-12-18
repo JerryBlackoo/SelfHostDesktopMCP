@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import http from 'node:http';
-import { traceHttp, elapsed } from './performance.js';
+import { traceHttp, elapsed, recordResponse, recordRpc } from './performance.js';
 import { relayTo, RelayError } from './relay.js';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
@@ -55,7 +55,9 @@ const oauth = createOAuth({ db, publicUrl: cfg.publicUrl, log });
 const pairing = createPairing({ db, log });
 const screenshotDownloads = createScreenshotDownloads(cfg.publicUrl);
 const json = (res, code, body, headers = {}) => {
+  const start = performance.now();
   const payload = Buffer.from(JSON.stringify(body));
+  recordResponse(res, start, payload.length);
   res.writeHead(code, { 'content-type': 'application/json', 'content-length': payload.length, ...headers });
   res.end(payload);
 };
@@ -136,7 +138,29 @@ const META = new Set(GATEWAY_TOOLS.map((t) => t.name));
 // else is reached through tools_list + tool_call.
 const getSetting = (k) => statement('SELECT value FROM settings WHERE key=?').get(k)?.value ?? null;
 const setSetting = (k, v) => statement('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, v);
-const builtinSnapshot = () => { try { return JSON.parse(getSetting('builtin_tools') ?? '[]'); } catch { return []; } };
+// Compact only when the persisted snapshot or live tool-array identity changes.
+const compactGatewayTools = GATEWAY_TOOLS.map(t => compactToolForList(t));
+const liveToolCache = new WeakMap();
+function compactExtra(list) {
+  if (!Array.isArray(list)) return [];
+  let compact = liveToolCache.get(list);
+  if (!compact) {
+    compact = list.filter(t => t && !META.has(t.name))
+      .map(t => compactToolForList(t, { withDevice: true }));
+    liveToolCache.set(list, compact);
+  }
+  return compact;
+}
+let stableToolCache = { raw: undefined, tools: [] };
+function stableExtra() {
+  const raw = getSetting('builtin_tools');
+  if (raw !== stableToolCache.raw) {
+    let list;
+    try { list = JSON.parse(raw ?? '[]'); } catch { list = []; }
+    stableToolCache = { raw, tools: compactExtra(list) };
+  }
+  return stableToolCache.tools;
+}
 const clientMode = (clientId, override) => (['stable', 'all'].includes(override) ? override : statement('SELECT tool_mode FROM client_settings WHERE client_id=?').get(clientId)?.tool_mode ?? 'stable');
 
 
@@ -182,13 +206,11 @@ async function handleRpc(ctx, msg) {
       };
     case 'tools/list': {
       // Compact for wire size: ChatGPT re-fetches this on every call without Accept-Encoding.
-      const extra = (list) => (list ?? []).filter((t) => t && !META.has(t.name))
-        .map((t) => compactToolForList(t, { withDevice: true }));
       const tools = [
-        ...GATEWAY_TOOLS.map((t) => compactToolForList(t)),
+        ...compactGatewayTools,
         ...(ctx.mode === 'stable'
-          ? extra(builtinSnapshot())
-          : extra((devices.get(resolveDevice(ctx)) ?? [...devices.values()][0])?.tools)),
+          ? stableExtra()
+          : compactExtra((devices.get(resolveDevice(ctx)) ?? [...devices.values()][0])?.tools)),
       ];
       return modern
         ? { resultType: 'complete', tools, ttlMs: ctx.mode === 'stable' ? 300_000 : 0, cacheScope: 'private' }
@@ -366,7 +388,7 @@ async function handleMcp(req, res, trace) {
 
   const bodyStart = performance.now();
   let msg;
-  try { msg = JSON.parse(await readBody(req)); } catch { return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+  try { const raw = await readBody(req); trace.request_bytes = Buffer.byteLength(raw); msg = JSON.parse(raw); } catch { return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
   if (Array.isArray(msg) || typeof msg !== 'object' || msg === null)
     return json(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batching not supported' } });
 
@@ -375,6 +397,8 @@ async function handleMcp(req, res, trace) {
     if (KNOWN_RPC.has(msg.method)) trace.rpc = msg.method;
     else if (SAFE_RPC.test(msg.method)) trace.rpc_method = msg.method;
   }
+
+  recordRpc(res, trace);
 
   // MCP 2026-07-28 per-request protocol version negotiation & header validation
   const hdrVer = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : '';
@@ -462,7 +486,9 @@ async function handleMcp(req, res, trace) {
   try {
     const mode = msg.method === 'tools/list'
       ? clientMode(client.client_id, new URL(req.url, 'http://x').searchParams.get('tools')) : undefined;
+    const rpcStart = performance.now();
     const result = await handleRpc({ client, session, mode, modern, trace, signal: controller.signal, headerDevice: req.headers['x-remote-device'] }, msg);
+    trace.rpc_ms = elapsed(rpcStart);
     json(res, 200, { jsonrpc: '2.0', id: msg.id, result });
   } catch (e) {
     if (e.rpc) trace.rpc_error = e.rpc.code;

@@ -28,6 +28,9 @@ def main():
     parser.add_argument("origin")
     parser.add_argument("--device", help="Probe a specific device using RMCP_PROBE_TOKEN")
     parser.add_argument("-n", type=int, default=5)
+    parser.add_argument("--mode", choices=("legacy", "stateless", "modern"), default="legacy",
+                        help="MCP lifecycle: legacy session, authenticated stateless POST, or modern discovery")
+    parser.add_argument("--tools-list", action="store_true", help="Measure tool discovery before each ping pair")
     parser.add_argument("--cold", action="store_true", help="Create a connection for each request")
     args = parser.parse_args()
     url = urlsplit(args.origin)
@@ -40,6 +43,8 @@ def main():
     token = os.getenv("RMCP_PROBE_TOKEN") if args.device else None
     if args.device and not token:
         parser.error("Authenticated mode requires RMCP_PROBE_TOKEN")
+    if not args.device and (args.mode != "legacy" or args.tools_list):
+        parser.error("Protocol options require --device")
     session, conn, counter = None, None, 0
 
     def sample(name):
@@ -47,7 +52,9 @@ def main():
         counter += 1
         if args.cold and conn:
             conn.close()
-        row = {"type": "mcp_client", "kind": name, "start_ms": time.time_ns() // 1000000}
+        row = {"type": "mcp_client", "kind": name, "mode": args.mode,
+               "cold": args.cold, "start_ms": time.time_ns() // 1000000}
+        row["connection_reused"] = bool(conn and conn.sock is not None)
         start = time.perf_counter()
         if not conn or conn.sock is None:
             conn = http.client.HTTPConnection(url.hostname, url.port or (443 if tls else 80), timeout=10)
@@ -73,14 +80,28 @@ def main():
                 elif name == "initialized":
                     msg.pop("id")
                     msg.update(method="notifications/initialized")
+                elif name in ("tools/list", "server/discover"):
+                    msg.update(method=name, params={})
                 else:
                     params = {"name": name, "arguments": {"device_id": args.device} if name == "agent_ping" else {}}
                     msg.update(method="tools/call", params=params)
+                if args.mode == "modern":
+                    headers["Mcp-Protocol-Version"] = "2026-07-28"
+                    headers["Mcp-Method"] = msg["method"]
+                    msg.setdefault("params", {})["_meta"] = {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28"}
                 body = json.dumps(msg)
+        row["request_bytes"] = len(body.encode("utf8")) if body else 0
         conn.request(method, "/mcp" if args.device else "/health", body, headers)
         resp = conn.getresponse()
         row["headers_ms"] = round((time.perf_counter() - start) * 1000, 3)
-        data = resp.read(16384)
+        # Drain the entire response to keep persistent connections reusable.
+        # Bound diagnostic response size; never print the returned tool schemas.
+        data = resp.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            conn.close()
+            raise RuntimeError("response exceeds probe byte limit")
+        row["response_bytes"] = len(data)
         row.update(end_ms=time.time_ns() // 1000000, total_ms=round((time.perf_counter()-start)*1000, 3),
                    status=resp.status, trace_id=resp.getheader("X-Request-ID"))
         if conn.sock:
@@ -94,11 +115,15 @@ def main():
         print(json.dumps(row), flush=True)
 
     try:
-        if args.device:
+        if args.device and args.mode == "legacy":
             sample("initialize")
             sample("initialized")
+        elif args.device and args.mode == "modern":
+            sample("server/discover")
         for _ in range(args.n):
             if args.device:
+                if args.tools_list:
+                    sample("tools/list")
                 sample("gateway_ping")
                 sample("agent_ping")
             else:

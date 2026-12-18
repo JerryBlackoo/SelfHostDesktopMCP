@@ -5,6 +5,9 @@ import { createHash } from 'node:crypto';
 import { check } from './policy.js';
 
 const MAX_BYTES = 256 * 1024, MAX_ITEMS = 20, MAX_LINES = 1000;
+const MAX_DEPTH = 4, MAX_DIRECTORIES = 24, MAX_ENTRIES = 300, MAX_SCANNED = 600;
+const ignoredDirectories = new Set(['.git','node_modules','dist','build','coverage','.cache','.venv','__pycache__']);
+const entrypoints = /^(?:(?:src|app)\/)?(?:index|main|app|server)\.(?:js|mjs|cjs|ts|tsx|py|go|rs|java)$/i;
 const filePath = { type: 'string', minLength: 1, maxLength: 1024 };
 const ranges = {
   offset: { type: 'integer', minimum: 0, maximum: 10000000 },
@@ -14,6 +17,7 @@ const ranges = {
 const file = { type: 'object', properties: { path: filePath, ...ranges }, required: ['path'], additionalProperties: false };
 const files = { type: 'array', items: file, minItems: 1, maxItems: MAX_ITEMS };
 const maxTotalBytes = { type: 'integer', minimum: 1, maximum: MAX_BYTES };
+const globList = { type: 'array', items: { type: 'string', minLength: 1, maxLength: 128 }, maxItems: MAX_ITEMS };
 const operations = ['read_file', 'get_file_info', 'list_directory'];
 const schema = (name, description, properties, required) => ({
   name, description, annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -23,8 +27,9 @@ export const batchTools = [
   schema('read_files_batch', 'Read up to 20 local UTF-8 source files in one call. Absolute paths, zero-based line ranges. Reuse ifVersion only for the same page. Check per-file errors and truncation.', { files }, ['files']),
   schema('read_only_batch', 'Run only the listed read, stat or single-level directory operations. Absolute local paths. No shell input.',
     { operations: { ...files, items: { ...file, properties: { ...file.properties, name: { type: 'string', enum: operations } }, required: ['name','path'] } } }, ['operations']),
-  schema('read_project_context', 'List project entries, manifests and test locations. Read selected relative source paths. Git status requires local opt-in for this exact root.',
-    { root: filePath, files: { ...files, minItems: 0 }, gitStatus: { type: 'boolean' } }, ['root']),
+  schema('read_project_context', 'List a bounded project tree and read selected source files and manifests. Use depth (1–4), include/exclude relative globs. Git status is opt-in.',
+    { root: filePath, files: { ...files, minItems: 0 }, depth: { type: 'integer', minimum: 1, maximum: MAX_DEPTH },
+      include: globList, exclude: globList, gitStatus: { type: 'boolean' } }, ['root']),
 ];
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -108,6 +113,72 @@ async function operation(ctx, item, root) {
   return { content: visible.join('\n'), truncated: entries.length > 300 };
 }
 
+// Relative POSIX globs match only auto-discovered paths; explicit files still
+// use the existing per-file authorization and override discovery filters.
+function validateGlobs(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_ITEMS || !value.every(pattern =>
+      valid(pattern) && pattern.length <= 128 && !path.posix.isAbsolute(pattern) &&
+      !pattern.includes('\\') && !/[:{}!()[\]]/.test(pattern))) fail('INVALID_ARGUMENT');
+  return value;
+}
+const matches = (relative, patterns) => patterns.some(pattern => path.posix.matchesGlob(relative, pattern));
+
+async function projectTree(ctx, root, depth, excludes, budget) {
+  const queue = [{ real: root, relative: '', level: 1 }];
+  const seen = new Set([root]);
+  const entries = [], selected = [];
+  const skipped = { excluded: 0, denied: 0, depthLimit: 0, entryLimit: 0, directoryLimit: 0, byteLimit: 0, scanLimit: 0 };
+  let bytes = 0, directories = 0, scanned = 0, truncated = false;
+  walk: while (queue.length) {
+    ctx.signal.throwIfAborted();
+    if (directories >= MAX_DIRECTORIES) {
+      skipped.directoryLimit += queue.length; truncated = true; break;
+    }
+    const dir = queue.shift();
+    directories++;
+    let raw;
+    try { raw = await backend(ctx, 'list_directory', { path: dir.real, depth: 1 }); }
+    catch (e) {
+      if (!dir.relative) throw e;
+      ctx.signal.throwIfAborted(); skipped.denied++; truncated = true; continue;
+    }
+    for (const line of raw.split('\n', MAX_SCANNED + 1)) {
+      ctx.signal.throwIfAborted();
+      if (++scanned > MAX_SCANNED) { skipped.scanLimit++; truncated = true; break walk; }
+      if (entries.length >= MAX_ENTRIES) { skipped.entryLimit++; truncated = true; break walk; }
+      if (/^\[WARNING\]/.test(line)) { truncated = true; skipped.entryLimit++; continue; }
+      const match = /^\[(FILE|DIR)\] (.+)$/.exec(line);
+      if (!match || !valid(match[2]) || path.basename(match[2]) !== match[2]) continue;
+      const [, kind, name] = match;
+      const relative = dir.relative ? dir.relative + '/' + name : name;
+      if ((kind === 'DIR' && ignoredDirectories.has(name)) || matches(relative, excludes) ||
+          (kind === 'DIR' && matches(relative + '/', excludes))) {
+        skipped.excluded++; continue;
+      }
+      const child = path.join(dir.real, name);
+      // Do not expose denied names or follow symlinks outside the requested root.
+      let real;
+      try {
+        if (check(ctx.policy, 'list_directory', { path: child })) fail('POLICY_DENIED');
+        real = await fs.realpath(child);
+        if (!inside(root, real) || check(ctx.policy, 'list_directory', { path: real })) fail('ROOT_ESCAPE');
+      } catch { skipped.denied++; continue; }
+      const text = '[' + kind + '] ' + relative;
+      const size = Buffer.byteLength(text) + (entries.length ? 1 : 0);
+      if (bytes + size > budget) { skipped.byteLimit++; truncated = true; continue; }
+      entries.push(text); bytes += size;
+      if (kind === 'FILE') selected.push(relative);
+      else if (dir.level < depth && !seen.has(real)) {
+        seen.add(real); queue.push({ real, relative, level: dir.level + 1 });
+      } else if (dir.level >= depth) {
+        skipped.depthLimit++;
+      }
+    }
+  }
+  return { content: entries.join('\n'), truncated, skipped, selected, directories };
+}
+
 async function gitSummary(ctx, root) {
   // Git status can invoke repository-defined filters. Require an operator-trusted checkout.
   if (process.platform === 'win32' || !Array.isArray(ctx.trusted) || !ctx.trusted.includes(root) ||
@@ -144,15 +215,21 @@ export async function runBatch(ctx, name, args) {
     if (!valid(args.root) || !path.isAbsolute(args.root) || ('gitStatus' in args && typeof args.gitStatus !== 'boolean'))
       fail('INVALID_ARGUMENT');
     root = await authorize(ctx.policy, 'list_directory', args.root);
-    const dir = await operation(ctx, { name: 'list_directory', path: root });
-    if (Buffer.byteLength(dir.content) > budget) fail('BYTE_LIMIT');
+    const depth = args.depth ?? 1;
+    if (!integer(depth, 1, MAX_DEPTH)) fail('INVALID_ARGUMENT');
+    const includes = validateGlobs(args.include), excludes = validateGlobs(args.exclude);
+    const { selected, ...dir } = await projectTree(ctx, root, depth, excludes, budget);
     output.directory = dir;
     output.totalBytes += Buffer.byteLength(dir.content);
     const entries = dir.content.split('\n').map(line => line.replace(/^\[\w+\] /,''));
-    output.testEntries = entries.filter(f => /^(tests?|spec|__tests__)$|\.(test|spec)\./i.test(f));
-    for (const f of entries) {
-      if (items.length < MAX_ITEMS && manifests.has(f) && !items.some(item => item.path === f))
-        items.push({ name: 'read_file', path: f, length: 100 });
+    output.testEntries = entries.filter(f => /^(tests?|spec|__tests__)$|\.(test|spec)\./i.test(path.posix.basename(f)));
+    const discovered = selected.filter(f => includes.length ? matches(f, includes) :
+      (manifests.has(path.posix.basename(f)) || entrypoints.test(f)));
+    output.autoFilesSkipped = 0;
+    for (const f of discovered) {
+      if (items.some(item => item.path === f)) continue;
+      if (items.length >= MAX_ITEMS) { output.autoFilesSkipped++; continue; }
+      items.push({ name: 'read_file', path: f, length: 100 });
     }
     if (args.gitStatus) {
       try {

@@ -19,10 +19,16 @@ test('trace joins response, audit, agent and proxy; session/heartbeat coalescing
     assert.equal(row.status,'success');
     assert.equal(row.request_id, value.request_id ?? r.trace);
     assert.ok(evt.auth_ms >= 0 && evt.session_ms >= 0 && evt.audit_ms >= 0);
+    assert.match(evt.gateway_span_id, /^[a-f0-9]{16}$/);
+    assert.ok(evt.serialization_ms >= 0 && evt.rpc_ms >= 0 && evt.request_bytes > 0);
+    assert.equal(evt.response_bytes, r.bytes);
     if (name === 'gateway_ping') assert.equal(evt.relay_ms,undefined);
     else {
       assert.equal(evt.request_id, value.request_id);
       assert.ok(evt.agent.agent_ms >= 0);
+      assert.match(evt.relay_span_id, /^[a-f0-9]{16}$/);
+      assert.match(evt.agent.span_id, /^[a-f0-9]{16}$/);
+      assert.equal(evt.agent.parent_span_id, evt.relay_span_id);
       assert.equal(evt.agent.backend_ms,undefined);
     }
   }
@@ -279,4 +285,29 @@ test('MCP 2026-07-28 server/discover, stateless results, header validation, and 
   const legacyInit = await e.rpc('initialize', { protocolVersion: '2025-06-18' });
   assert.equal(legacyInit.body.result.protocolVersion, '2025-06-18');
   assert.equal(legacyInit.body.result.resultType, undefined);
+});
+
+test('compact tool discovery cache invalidates stable snapshot and isolates live mode', async t => {
+  const e = await lab();
+  t.after(e.close);
+  const list = async () => (await e.rpc('tools/list')).body.result.tools;
+  assert.ok((await list()).some(t=>t.name==='echo'));
+  const put = e.db.prepare("UPDATE settings SET value=? WHERE key='builtin_tools'");
+  const item = {name:'new_tool',description:'New tool',inputSchema:{type:'object',properties:{text:{type:'string'}}}};
+  put.run(JSON.stringify([item]));
+  const first = await list(), second = await list();
+  assert.deepEqual(first,second);
+  assert.ok(first.some(t=>t.name==='new_tool'));
+  assert.ok(!first.some(t=>t.name==='echo'));
+  e.db.prepare("INSERT INTO client_settings VALUES ('lab','all')").run();
+  const live = await list();
+  assert.ok(live.some(t=>t.name==='echo'));
+  assert.ok(!live.some(t=>t.name==='new_tool'));
+  e.db.prepare("UPDATE client_settings SET tool_mode='stable' WHERE client_id='lab'").run();
+  put.run('{"malformed":"not an array"}');
+  const fallback = await list();
+  assert.ok(fallback.some(t=>t.name==='gateway_ping'));
+  assert.ok(!fallback.some(t=>t.name==='new_tool'));
+  put.run(JSON.stringify([{...item,name:'changed_tool'}]));
+  assert.ok((await list()).some(t=>t.name==='changed_tool'));
 });
